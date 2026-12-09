@@ -115,7 +115,9 @@ async function initMongo() {
   await collections.participants.createIndex({ userId: 1 }, { unique: true });
   await collections.participants.createIndex({ number: 1 }, { unique: true });
   await collections.pending.createIndex({ userId: 1 }, { unique: true });
-  await collections.votes.createIndex({ voterId: 1 }, { unique: true });
+  // Eski voterId_1 unique indeksini olib tashlash (har bir videoga 1 marta 1-10 baho berish uchun)
+  await collections.votes.dropIndex('voterId_1').catch(() => {});
+  await collections.votes.createIndex({ voterId: 1, participantNumber: 1 }, { unique: true });
   await collections.votes.createIndex({ participantNumber: 1 });
 
   const initialChannels = (CONFIG.CHANNELS || []).filter(
@@ -265,12 +267,47 @@ function getSubscribeKeyboard(missingChannels) {
   return { inline_keyboard: rows };
 }
 
-function getVoteKeyboard(participantNumber, voteCount) {
+function getVoteKeyboard(participantNumber, stats = { count: 0, totalScore: 0, avgScore: 0 }) {
   if (!CONFIG.ENABLE_VOTING) return undefined;
+  const count = stats?.count ?? 0;
+  const totalScore = stats?.totalScore ?? 0;
+  const avgText = count > 0 ? Number(stats.avgScore).toFixed(1) : '0.0';
+  const row1 = [1, 2, 3, 4, 5].map((n) => ({
+    text: String(n),
+    callback_data: `rate:${participantNumber}:${n}`
+  }));
+  const row2 = [6, 7, 8, 9, 10].map((n) => ({
+    text: String(n),
+    callback_data: `rate:${participantNumber}:${n}`
+  }));
   return {
     inline_keyboard: [
-      [{ text: `❤️ Ovoz berish (${voteCount})`, callback_data: `vote:${participantNumber}` }]
+      [{ text: `⭐ ${avgText}/10 • ${totalScore} ball (${count} ta baho)`, callback_data: `rate_info:${participantNumber}` }],
+      row1,
+      row2
     ]
+  };
+}
+
+async function getParticipantVoteStats(participantNumber) {
+  const agg = await collections.votes.aggregate([
+    { $match: { participantNumber } },
+    {
+      $group: {
+        _id: '$participantNumber',
+        count: { $sum: 1 },
+        totalScore: { $sum: { $ifNull: ['$score', 1] } }
+      }
+    }
+  ]).toArray();
+  const row = agg[0];
+  if (!row || row.count === 0) {
+    return { count: 0, totalScore: 0, avgScore: 0 };
+  }
+  return {
+    count: row.count,
+    totalScore: row.totalScore,
+    avgScore: Number((row.totalScore / row.count).toFixed(2))
   };
 }
 
@@ -401,7 +438,7 @@ async function publishVideoToGroup(entry) {
     caption,
     parse_mode: 'HTML'
   };
-  const kb = getVoteKeyboard(nextNumber, 0);
+  const kb = getVoteKeyboard(nextNumber, { count: 0, totalScore: 0, avgScore: 0 });
   if (kb) payload.reply_markup = kb;
 
   let sentMsg;
@@ -451,19 +488,33 @@ async function getTopParticipants(limit = 5) {
   if (participants.length === 0) return [];
 
   const voteAgg = await collections.votes.aggregate([
-    { $group: { _id: '$participantNumber', count: { $sum: 1 } } }
+    {
+      $group: {
+        _id: '$participantNumber',
+        count: { $sum: 1 },
+        totalScore: { $sum: { $ifNull: ['$score', 1] } }
+      }
+    }
   ]).toArray();
-  const voteMap = new Map(voteAgg.map((v) => [v._id, v.count]));
+  const voteMap = new Map(voteAgg.map((v) => [v._id, v]));
 
   return participants
-    .map((p) => ({
-      number: p.number,
-      name: p.name,
-      username: p.username,
-      userId: p.userId,
-      votes: voteMap.get(p.number) ?? 0
-    }))
-    .sort((a, b) => b.votes - a.votes || a.number - b.number)
+    .map((p) => {
+      const stat = voteMap.get(p.number);
+      const votes = stat?.count ?? 0;
+      const totalScore = stat?.totalScore ?? 0;
+      const avgScore = votes > 0 ? Number((totalScore / votes).toFixed(2)) : 0;
+      return {
+        number: p.number,
+        name: p.name,
+        username: p.username,
+        userId: p.userId,
+        votes,
+        totalScore,
+        avgScore
+      };
+    })
+    .sort((a, b) => b.totalScore - a.totalScore || b.avgScore - a.avgScore || b.votes - a.votes || a.number - b.number)
     .slice(0, limit);
 }
 
@@ -673,10 +724,13 @@ async function handlePrivateMessage(msg) {
       });
       return;
     }
-    const voteCount = await collections.votes.countDocuments({ participantNumber: p.number });
+    const stats = await getParticipantVoteStats(p.number);
     await tgApi('sendMessage', {
       chat_id: chatId,
-      text: `🎬 Sizning tartib raqamingiz: <b>№${p.number}</b>\n❤️ Ovozlar soni: <b>${voteCount} ta</b>`,
+      text:
+        `🎬 Sizning tartib raqamingiz: <b>№${p.number}</b>\n` +
+        `⭐ Jami ball: <b>${stats.totalScore}</b>\n` +
+        `📊 O'rtacha baho: <b>${stats.avgScore.toFixed(1)}/10</b> (${stats.count} ta baho)`,
       parse_mode: 'HTML',
       reply_markup: getMainReplyKeyboard(userId)
     });
@@ -692,7 +746,7 @@ async function handlePrivateMessage(msg) {
     let out = '🏆 <b>Eng ko\'p ovoz olganlar (Top-5)</b>\n\n';
     top.forEach((r, idx) => {
       const uname = r.username ? ` (@${escapeHtml(r.username)})` : '';
-      out += `${idx + 1}. <b>№${r.number}</b> — ${escapeHtml(r.name)}${uname} — ❤️ <b>${r.votes}</b>\n`;
+      out += `${idx + 1}. <b>№${r.number}</b> — ${escapeHtml(r.name)}${uname} — ⭐ <b>${r.totalScore} ball</b> (${r.avgScore.toFixed(1)}/10, ${r.votes} ta)\n`;
     });
     await tgApi('sendMessage', { chat_id: chatId, text: out, parse_mode: 'HTML' });
     return;
@@ -1006,7 +1060,7 @@ async function handleCallbackQuery(query) {
           `📌 Holat: <b>${settings.isOpen ? '🟢 Ochiq' : '🔴 Yopiq'}</b>\n` +
           `👥 Qatnashchilar: <b>${total} ta</b>\n` +
           `⏳ Kutayotganlar: <b>${pendingCount} ta</b>\n` +
-          `❤️ Ovozlar: <b>${voteCount} ta</b>\n` +
+          `⭐ Baholar: <b>${voteCount} ta</b>\n` +
           `📏 Video limiti: <b>${settings.maxSizeMb} MB / ${settings.maxDurationSec} soniya</b>`,
         parse_mode: 'HTML'
       });
@@ -1019,7 +1073,7 @@ async function handleCallbackQuery(query) {
       let out = '🏆 <b>Top-10 ishtirokchi</b>\n\n';
       top.forEach((r, idx) => {
         const uname = r.username ? ` (@${escapeHtml(r.username)})` : '';
-        out += `${idx + 1}. <b>№${r.number}</b> — ${escapeHtml(r.name)}${uname} — ❤️ <b>${r.votes}</b>\n`;
+        out += `${idx + 1}. <b>№${r.number}</b> — ${escapeHtml(r.name)}${uname} — ⭐ <b>${r.totalScore} ball</b> (${r.avgScore.toFixed(1)}/10, ${r.votes} ta)\n`;
       });
       await tgApi('sendMessage', { chat_id: query.message.chat.id, text: out, parse_mode: 'HTML' });
     } else if (action === 'open' || action === 'close') {
@@ -1118,11 +1172,37 @@ async function handleCallbackQuery(query) {
     return;
   }
 
-  // Ovoz berish
-  if (data.startsWith('vote:') && CONFIG.ENABLE_VOTING) {
-    const numStr = data.slice(5);
+  // Baholash ma'lumoti
+  if (data.startsWith('rate_info:') && CONFIG.ENABLE_VOTING) {
+    const numStr = data.slice(10);
     if (!/^\d{1,10}$/.test(numStr)) return;
     const targetNum = Number.parseInt(numStr, 10);
+    const stats = await getParticipantVoteStats(targetNum);
+    await tgApi('answerCallbackQuery', {
+      callback_query_id: query.id,
+      text: `⭐ №${targetNum}: o'rtacha ${stats.avgScore.toFixed(1)}/10 (${stats.totalScore} ball, ${stats.count} ta baho). Pastdagi 1-10 tugmalardan birini bosing!`,
+      show_alert: true
+    }).catch(() => {});
+    return;
+  }
+
+  // Baholash (1 dan 10 gacha)
+  if ((data.startsWith('rate:') || data.startsWith('vote:')) && CONFIG.ENABLE_VOTING) {
+    let targetNum = 0;
+    let score = 10;
+
+    if (data.startsWith('rate:')) {
+      const parts = data.split(':');
+      if (parts.length !== 3 || !/^\d{1,10}$/.test(parts[1]) || !/^\d{1,2}$/.test(parts[2])) return;
+      targetNum = Number.parseInt(parts[1], 10);
+      score = Number.parseInt(parts[2], 10);
+      if (score < 1 || score > 10) return;
+    } else {
+      const numStr = data.slice(5);
+      if (!/^\d{1,10}$/.test(numStr)) return;
+      targetNum = Number.parseInt(numStr, 10);
+      score = 1;
+    }
 
     if (processingVotes.has(userId)) return;
     processingVotes.add(userId);
@@ -1137,17 +1217,17 @@ async function handleCallbackQuery(query) {
       if (missing.length > 0) {
         await tgApi('answerCallbackQuery', {
           callback_query_id: query.id,
-          text: '⚠️ Ovoz berish uchun avval kanalga obuna bo\'ling!',
+          text: '⚠️ Baho berish uchun avval kanalga obuna bo\'ling!',
           show_alert: true
         });
         return;
       }
 
-      const existingVote = await collections.votes.findOne({ voterId: userId });
+      const existingVote = await collections.votes.findOne({ voterId: userId, participantNumber: targetNum });
       if (existingVote) {
         await tgApi('answerCallbackQuery', {
           callback_query_id: query.id,
-          text: `Siz allaqachon №${existingVote.participantNumber} ga ovoz bergansiz!`,
+          text: `Siz №${targetNum} ga allaqachon ${existingVote.score ?? 1}/10 baho bergansiz!`,
           show_alert: true
         });
         return;
@@ -1156,20 +1236,21 @@ async function handleCallbackQuery(query) {
       await collections.votes.insertOne({
         voterId: userId,
         participantNumber: targetNum,
+        score,
         votedAt: new Date()
       });
 
-      const newCount = await collections.votes.countDocuments({ participantNumber: targetNum });
+      const stats = await getParticipantVoteStats(targetNum);
       await tgApi('answerCallbackQuery', {
         callback_query_id: query.id,
-        text: `❤️ №${targetNum} ga ovozingiz qabul qilindi!`
+        text: `⭐ №${targetNum} ga ${score}/10 baho berdingiz!`
       });
 
       if (query.message) {
         await tgApi('editMessageReplyMarkup', {
           chat_id: query.message.chat.id,
           message_id: query.message.message_id,
-          reply_markup: getVoteKeyboard(targetNum, newCount)
+          reply_markup: getVoteKeyboard(targetNum, stats)
         }).catch(() => {});
       }
     } finally {
@@ -1336,7 +1417,7 @@ async function renderAdminDashboard() {
       <td>${escapeHtml(p.name)}</td>
       <td>${p.username ? '@' + escapeHtml(p.username) : '—'}</td>
       <td><code>${p.userId}</code></td>
-      <td>❤️ ${p.votes}</td>
+      <td>⭐ ${p.totalScore} ball (${p.avgScore.toFixed(1)}/10, ${p.votes} ta)</td>
       <td>
         <form method="POST" action="/admin/reset" style="margin:0">
           <input type="hidden" name="userId" value="${p.userId}">
@@ -1377,7 +1458,7 @@ th{color:#94a3b8;font-weight:600}
   <div class="grid">
     <div class="stat">Qabul holati<b>${settings.isOpen ? '🟢 Ochiq' : '🔴 Yopiq'}</b></div>
     <div class="stat">Qatnashchilar<b>${list.length} ta</b></div>
-    <div class="stat">Jami ovozlar<b>${totalVotes} ta</b></div>
+    <div class="stat">Jami baholar<b>${totalVotes} ta</b></div>
     <div class="stat">Kutayotganlar<b>${pendingCount} ta</b></div>
   </div>
 
@@ -1433,7 +1514,7 @@ th{color:#94a3b8;font-weight:600}
   <div class="panel" style="overflow-x:auto">
     <h2 style="margin:0 0 12px;font-size:16px">👥 Qatnashchilar ro'yxati</h2>
     <table>
-      <thead><tr><th>№</th><th>Ism</th><th>Username</th><th>User ID</th><th>Ovoz</th><th>Amal</th></tr></thead>
+      <thead><tr><th>№</th><th>Ism</th><th>Username</th><th>User ID</th><th>Baho</th><th>Amal</th></tr></thead>
       <tbody>${rowsHtml || '<tr><td colspan="6">Hali qatnashchilar yo\'q</td></tr>'}</tbody>
     </table>
   </div>
@@ -1509,10 +1590,10 @@ function startHttpServer() {
 
         if (req.method === 'GET' && urlPath === '/admin/export.csv') {
           const list = await getTopParticipants(5000);
-          let csv = 'Raqam,Ism,Username,UserID,Ovozlar\n';
+          let csv = 'Raqam,Ism,Username,UserID,JamiBall,OrtachaBaho,BaholarSoni\n';
           for (const p of list) {
             const safeName = `"${String(p.name).replaceAll('"', '""')}"`;
-            csv += `${p.number},${safeName},${p.username || ''},${p.userId},${p.votes}\n`;
+            csv += `${p.number},${safeName},${p.username || ''},${p.userId},${p.totalScore},${p.avgScore},${p.votes}\n`;
           }
           res.writeHead(200, {
             'Content-Type': 'text/csv; charset=utf-8',
