@@ -311,6 +311,32 @@ async function getParticipantVoteStats(participantNumber) {
   };
 }
 
+function getResubmitKeyboard() {
+  return {
+    inline_keyboard: [
+      [{ text: '🗑 Videoni o\'chirib qayta yuklash', callback_data: 'resubmit:ask' }]
+    ]
+  };
+}
+
+async function deleteUserSubmission(userId) {
+  const settings = await getSettings();
+  const deletedParticipant = await collections.participants.findOneAndDelete({ userId });
+  const deletedPending = await collections.pending.findOneAndDelete({ userId });
+
+  if (deletedParticipant) {
+    if (settings.groupId && deletedParticipant.groupMessageId) {
+      await tgApi('deleteMessage', {
+        chat_id: settings.groupId,
+        message_id: deletedParticipant.groupMessageId
+      }).catch(() => {});
+    }
+    await collections.votes.deleteMany({ participantNumber: deletedParticipant.number });
+  }
+
+  return { deletedParticipant, deletedPending };
+}
+
 function isSafeChannelUrl(url) {
   return typeof url === 'string' && /^(https:\/\/t\.me\/|http:\/\/t\.me\/|tg:\/\/)/i.test(url.trim());
 }
@@ -700,10 +726,9 @@ async function handlePrivateMessage(msg) {
       return;
     }
     const targetId = Number.parseInt(targetStr, 10);
-    const resP = await collections.participants.deleteOne({ userId: targetId });
-    const resPend = await collections.pending.deleteOne({ userId: targetId });
-    if (resP.deletedCount > 0 || resPend.deletedCount > 0) {
-      await tgApi('sendMessage', { chat_id: chatId, text: `✅ <code>${targetId}</code> limiti tozalandi.`, parse_mode: 'HTML' });
+    const { deletedParticipant, deletedPending } = await deleteUserSubmission(targetId);
+    if (deletedParticipant || deletedPending) {
+      await tgApi('sendMessage', { chat_id: chatId, text: `✅ <code>${targetId}</code> videosi o'chirildi va limiti tozalandi.`, parse_mode: 'HTML' });
     } else {
       await tgApi('sendMessage', { chat_id: chatId, text: '⚠️ Bunday ID li qatnashchi topilmadi.' });
     }
@@ -720,7 +745,7 @@ async function handlePrivateMessage(msg) {
         text: pend
           ? '⏳ Videongiz hozirda admin tasdig\'ini kutmoqda.'
           : 'Siz hali video yubormagansiz. «🎬 Video yuborish» tugmasini bosing.',
-        reply_markup: getMainReplyKeyboard(userId)
+        reply_markup: pend ? getResubmitKeyboard() : getMainReplyKeyboard(userId)
       });
       return;
     }
@@ -732,7 +757,7 @@ async function handlePrivateMessage(msg) {
         `⭐ Jami ball: <b>${stats.totalScore}</b>\n` +
         `📊 O'rtacha baho: <b>${stats.avgScore.toFixed(1)}/10</b> (${stats.count} ta baho)`,
       parse_mode: 'HTML',
-      reply_markup: getMainReplyKeyboard(userId)
+      reply_markup: getResubmitKeyboard()
     });
     return;
   }
@@ -772,7 +797,7 @@ async function handlePrivateMessage(msg) {
         chat_id: chatId,
         text: `✅ Siz allaqachon video yuborgansiz!\nSizning guruhdagi tartib raqamingiz: <b>№${existing.number}</b>`,
         parse_mode: 'HTML',
-        reply_markup: getMainReplyKeyboard(userId)
+        reply_markup: getResubmitKeyboard()
       });
       return;
     }
@@ -782,7 +807,7 @@ async function handlePrivateMessage(msg) {
       await tgApi('sendMessage', {
         chat_id: chatId,
         text: '⏳ Videongiz hozirda admin tasdig\'ini kutmoqda.',
-        reply_markup: getMainReplyKeyboard(userId)
+        reply_markup: getResubmitKeyboard()
       });
       return;
     }
@@ -832,15 +857,20 @@ async function handlePrivateMessage(msg) {
       if (existing) {
         await tgApi('sendMessage', {
           chat_id: chatId,
-          text: `❌ Har bir ishtirokchi faqat <b>1 ta</b> video yubora oladi.\nSizning tartib raqamingiz: <b>№${existing.number}</b>`,
-          parse_mode: 'HTML'
+          text: `❌ Har bir ishtirokchi faqat <b>1 ta</b> video yubora oladi.\nSizning tartib raqamingiz: <b>№${existing.number}</b>\n\nYangi video yuklash uchun avval oldingisini o'chiring:`,
+          parse_mode: 'HTML',
+          reply_markup: getResubmitKeyboard()
         });
         return;
       }
 
       const pend = await collections.pending.findOne({ userId });
       if (pend) {
-        await tgApi('sendMessage', { chat_id: chatId, text: '⏳ Videongiz admin tasdig\'ini kutmoqda.' });
+        await tgApi('sendMessage', {
+          chat_id: chatId,
+          text: '⏳ Videongiz admin tasdig\'ini kutmoqda.\n\nBoshqa video yuklash uchun oldingisini bekor qilishingiz mumkin:',
+          reply_markup: getResubmitKeyboard()
+        });
         return;
       }
 
@@ -1035,6 +1065,97 @@ async function handleCallbackQuery(query) {
         parse_mode: 'HTML',
         reply_markup: getMainReplyKeyboard(userId)
       });
+    }
+    return;
+  }
+
+  // Videoni o'chirib qayta yuklash
+  if (data.startsWith('resubmit:')) {
+    const step = data.slice(9);
+    const chatId = query.message?.chat?.id ?? userId;
+
+    if (step === 'cancel') {
+      await tgApi('answerCallbackQuery', { callback_query_id: query.id, text: 'Bekor qilindi.' }).catch(() => {});
+      if (query.message) {
+        await tgApi('editMessageReplyMarkup', {
+          chat_id: chatId,
+          message_id: query.message.message_id,
+          reply_markup: { inline_keyboard: [] }
+        }).catch(() => {});
+      }
+      return;
+    }
+
+    const settings = await getSettings();
+    if (!settings.isOpen) {
+      await tgApi('answerCallbackQuery', {
+        callback_query_id: query.id,
+        text: '🔴 Qabul yopilganligi sababli videoni o\'chirib bo\'lmaydi.',
+        show_alert: true
+      });
+      return;
+    }
+
+    if (step === 'ask') {
+      const existing = await collections.participants.findOne({ userId });
+      const pend = await collections.pending.findOne({ userId });
+      if (!existing && !pend) {
+        await tgApi('answerCallbackQuery', {
+          callback_query_id: query.id,
+          text: 'Sizda faol video topilmadi. Yangi video yuborishingiz mumkin!',
+          show_alert: true
+        });
+        return;
+      }
+      await tgApi('answerCallbackQuery', { callback_query_id: query.id }).catch(() => {});
+      const warnText = existing
+        ? `⚠️ Guruhdagi <b>№${existing.number}</b> videongiz va barcha baholari o'chiriladi.\n\nRostdan ham o'chirib qayta yuklamoqchimisiz?`
+        : '⚠️ Tasdiq kutayotgan videongiz bekor qilinadi.\n\nRostdan ham o\'chirib qayta yuklamoqchimisiz?';
+      await tgApi('sendMessage', {
+        chat_id: chatId,
+        text: warnText,
+        parse_mode: 'HTML',
+        reply_markup: {
+          inline_keyboard: [[
+            { text: '✅ Ha, o\'chirish', callback_data: 'resubmit:confirm' },
+            { text: '❌ Yo\'q', callback_data: 'resubmit:cancel' }
+          ]]
+        }
+      });
+      return;
+    }
+
+    if (step === 'confirm') {
+      if (processingUsers.has(userId)) return;
+      processingUsers.add(userId);
+      try {
+        const { deletedParticipant, deletedPending } = await deleteUserSubmission(userId);
+        if (!deletedParticipant && !deletedPending) {
+          await tgApi('answerCallbackQuery', {
+            callback_query_id: query.id,
+            text: 'Video allaqachon o\'chirilgan.',
+            show_alert: true
+          });
+          return;
+        }
+        await tgApi('answerCallbackQuery', { callback_query_id: query.id, text: '✅ Video o\'chirildi!' });
+        if (query.message) {
+          await tgApi('editMessageText', {
+            chat_id: chatId,
+            message_id: query.message.message_id,
+            text: '🗑 Oldingi videongiz o\'chirildi.'
+          }).catch(() => {});
+        }
+        await tgApi('sendMessage', {
+          chat_id: chatId,
+          text: `✅ Endi yangi <b>1 ta video</b> yuborishingiz mumkin (maksimal <b>${settings.maxDurationSec} soniya</b>, <b>${settings.maxSizeMb} MB</b> gacha).`,
+          parse_mode: 'HTML',
+          reply_markup: getMainReplyKeyboard(userId)
+        });
+      } finally {
+        processingUsers.delete(userId);
+      }
+      return;
     }
     return;
   }
@@ -1665,8 +1786,7 @@ function startHttpServer() {
           const uidStr = form.get('userId') || '';
           if (/^\d{1,20}$/.test(uidStr)) {
             const uid = Number.parseInt(uidStr, 10);
-            await collections.participants.deleteOne({ userId: uid });
-            await collections.pending.deleteOne({ userId: uid });
+            await deleteUserSubmission(uid);
           }
           res.writeHead(302, { Location: '/admin' });
           res.end();
