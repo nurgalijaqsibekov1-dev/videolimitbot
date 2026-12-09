@@ -1,34 +1,16 @@
-# Telegram Video Limit & Tanlov Boti (Node.js 12.22.3)
+# Telegram Video Limit Bot (Node.js v24.21.0 + MongoDB + Render.com)
 
-Tashqi kutubxonalarsiz (`npm install` shart emas) ishlaydigan, xavfsizlik jihatidan kuchaytirilgan Telegram bot.
+## Asosiy imkoniyatlari
+- **Node.js v24.21.0** uchun yozilgan (tashqi HTTP kutubxonasiz, native `fetch` va `node:http` bilan).
+- **MongoDB** bazasi: barcha qatnashchilar, ovozlar va sozlamalar Render.com qayta ishga tushganda ham yo'qolmaydi.
+- **Admin uchun doimiy tugma:** `ADMIN_IDS` dagi adminlarga pastki menyuda **`⚙️ Admin panel`** tugmasi ko'rinib turadi.
+- **Dinamik video limitlari:** Admin Telegram ichidan ham, Veb Admin Paneldan ham video **MB hajmi** va **soniya davomiyligi** ni istalgan vaqtda o'zgartira oladi.
+- **Veb Admin Panel (`/admin`):** Parol bilan himoyalangan boshqaruv sahifasi va **CSV eksport**.
 
-## Yangi qo'shilgan imkoniyatlar
-- **Ovoz berish tizimi (`❤️ Ovoz berish`):** Har bir videoga inline tugma orqali 1 marta ovoz berish va `/top` buyrug'i bilan Top-10 g'oliblarni ko'rish.
-- **Admin moderatsiyasi (`REQUIRE_ADMIN_APPROVAL=true`):** Videolar guruhga chiqishidan oldin adminga Tasdiqlash/Rad etish tugmalari bilan yuboriladi.
-- **Video cheklovlari:** Maksimal davomiylik (`MAX_VIDEO_DURATION_SEC`) va hajm (`MAX_VIDEO_SIZE_MB`) nazorati.
-- **Qabulni boshqarish:** `/close` va `/open` buyruqlari.
-- **Xavfsizlik himoyasi:**
-  - `.env` fayli orqali tokenni koddan ajratish
-  - Har bir foydalanuvchi uchun spam/flood (rate-limit) himoyasi
-  - Prototype pollution (`hasOwn` va ID formatini tekshirish) himoyasi
-  - Barcha foydalanuvchi matnlari uchun HTML escaping va uzunlik cheklovi
-  - Admin buyruqlari va moderatsiya tugmalarida qat'iy `ADMIN_IDS` tekshiruvi
-
-## Ishga tushirish
-
-1. `.env.example` faylidan nusxa olib `.env` yarating va token hamda ID larni kiriting:
-   ```bash
-   cp .env.example .env
-   ```
-2. Botni guruhga va majburiy obuna kanaliga **admin** qilib qo'shing.
-3. Ishga tushiring:
-   ```bash
-   node video-limit-bot.js
-   ```
-
-## Admin buyruqlari
-- `/stats` — Qabul holati, jami qatnashchilar va ovozlar statistikasi
-- `/top` — Eng ko'p ovoz olgan Top-10 ishtirokchi
-- `/open` / `/close` — Video qabul qilishni ochish yoki yopish
-- `/reset_user <user_id>` — Foydalanuvchi limitini tozalash
-- `/id` — Chat yoki foydalanuvchi ID sini olish
+## Render.com da ishga tushirish
+1. GitHub repozitoriyga yuklang (`.env` ni yuklamang, `.gitignore` uni yashiradi).
+2. Render.com da **Web Service** yarating:
+   - **Build Command:** `npm install`
+   - **Start Command:** `node video-limit-bot.js`
+3. **Environment Variables** bo'limiga `.env.example` dagi barcha o'zgaruvchilarni kiriting (`BOT_TOKEN`, `MONGODB_URI`, `CHANNEL_ID`, `CHANNEL_URL`, `GROUP_ID`, `ADMIN_IDS`, `ADMIN_PASSWORD`).
+4. Veb Admin Panelga kirish uchun: `https://sizning-saytingiz.onrender.com/admin`

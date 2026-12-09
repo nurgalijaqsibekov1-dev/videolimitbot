@@ -1,12 +1,15 @@
 {
   "name": "telegram-video-limit-bot",
-  "version": "2.0.0",
-  "description": "Zero-dependency Telegram Video Limit & Contest Bot for Node.js 12.22.3+",
+  "version": "3.0.0",
+  "description": "Telegram Video Limit & Contest Bot with MongoDB and Web Admin Panel (Node.js 24+)",
   "main": "video-limit-bot.js",
   "scripts": {
     "start": "node video-limit-bot.js"
   },
   "engines": {
-    "node": ">=12.0.0"
+    "node": ">=24.0.0"
+  },
+  "dependencies": {
+    "mongodb": "^6.12.0"
   }
 }

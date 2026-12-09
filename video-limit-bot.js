@@ -1,43 +1,40 @@
 'use strict';
 
-const http = require('http');
-const https = require('https');
-const fs = require('fs');
-const path = require('path');
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { MongoClient } = require('mongodb');
 
 /**
- * Telegram Video Limit & Contest Bot (Node.js 12.22.3+ mos, tashqi kutubxonalarsiz)
+ * Telegram Video Limit & Tanlov Boti (Node.js v24.21.0 + MongoDB + Web Admin Panel)
  *
  * Imkoniyatlari:
- * 1. Bir nechta kanalga majburiy obuna tekshiruvi (getChatMember)
- * 2. Har bir ishtirokchi faqat 1 ta video yubora oladi
- * 3. Video davomiyligi va hajmi cheklovi
- * 4. Ixtiyoriy admin moderatsiyasi (Tasdiqlash / Rad etish tugmalari)
- * 5. Videolarni guruhga ketma-ket raqamlab tashlash (№1, №2, ...)
- * 6. Inline ovoz berish tizimi (❤️) va /top reytingi
- * 7. Qabulni ochish/yopish (/open, /close)
- * 8. Xavfsizlik: rate-limiting, prototype pollution himoyasi, HTML escaping,
- *    admin huquqlarini qat'iy tekshirish, atomik JSON baza, .env qo'llab-quvvatlash
+ * - MongoDB bilan to'liq integratsiya (Render.com qayta ishga tushganda ham ma'lumotlar saqlanadi)
+ * - Har bir ishtirokchi uchun 1 ta video limiti va majburiy obuna tekshiruvi
+ * - Admin uchun doimiy ko'rinib turadigan "⚙️ Admin panel" tugmasi
+ * - Admin bot ichidan ham, veb paneldan ham video MB hajmi va soniya limitini o'zgartira oladi
+ * - Inline ovoz berish (❤️) va Top reyting (/top)
+ * - Parol bilan himoyalangan Veb Admin Panel (/admin) + CSV eksport
  */
 
-// -------------------- .ENV YUKLOVCHI (0 kutubxona) --------------------
+// -------------------- .ENV YUKLOVCHI --------------------
 function loadEnvFile(envPath) {
   try {
     if (!fs.existsSync(envPath)) return;
     const content = fs.readFileSync(envPath, 'utf8');
-    const lines = content.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line || line.charAt(0) === '#') continue;
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
       const eqIdx = line.indexOf('=');
       if (eqIdx === -1) continue;
       const key = line.slice(0, eqIdx).trim();
       let val = line.slice(eqIdx + 1).trim();
-      if ((val.charAt(0) === '"' && val.charAt(val.length - 1) === '"') ||
-          (val.charAt(0) === "'" && val.charAt(val.length - 1) === "'")) {
+      if ((val.startsWith('"') && val.endsWith('"')) ||
+          (val.startsWith("'") && val.endsWith("'"))) {
         val = val.slice(1, -1);
       }
-      if (key && !Object.prototype.hasOwnProperty.call(process.env, key)) {
+      if (key && !Object.hasOwn(process.env, key)) {
         process.env[key] = val;
       }
     }
@@ -49,19 +46,19 @@ function loadEnvFile(envPath) {
 loadEnvFile(path.join(__dirname, '.env'));
 
 function parseAdminIds(raw) {
-  if (!raw) return [123456789];
+  if (!raw) return [];
   return raw
     .split(',')
-    .map(function (s) { return parseInt(s.trim(), 10); })
-    .filter(function (n) { return !isNaN(n) && n > 0; });
+    .map((s) => Number.parseInt(s.trim(), 10))
+    .filter((n) => Number.isInteger(n) && n > 0);
 }
 
 // ==================== SOZLAMALAR ====================
 const CONFIG = {
-  // .env faylidan olinadi (yoki shu yerga yozishingiz mumkin)
-  BOT_TOKEN: process.env.BOT_TOKEN || 'BU_YERGA_BOT_TOKEN_YOZING',
+  BOT_TOKEN: process.env.BOT_TOKEN || '',
+  MONGODB_URI: process.env.MONGODB_URI || '',
+  MONGODB_DB_NAME: process.env.MONGODB_DB_NAME || 'video_limit_bot',
 
-  // Majburiy obuna kanallari ro'yxati
   CHANNELS: [
     {
       id: process.env.CHANNEL_ID || '@KANAL_USERNAME',
@@ -70,210 +67,166 @@ const CONFIG = {
     }
   ],
 
-  // Videolar raqamlab tashlanadigan guruh ID si
-  GROUP_ID: process.env.GROUP_ID || '-1001234567890',
-
-  // Adminlarning Telegram user ID lari
+  GROUP_ID: process.env.GROUP_ID || '',
   ADMIN_IDS: parseAdminIds(process.env.ADMIN_IDS),
+  ADMIN_PASSWORD: process.env.ADMIN_PASSWORD || 'admin12345',
+  PUBLIC_URL: process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL || '',
 
-  // true bo'lsa, video guruhga chiqishidan oldin admin tasdiqlashi kerak bo'ladi
+  DEFAULT_MAX_DURATION_SEC: Number.parseInt(process.env.MAX_VIDEO_DURATION_SEC || '120', 10),
+  DEFAULT_MAX_SIZE_MB: Number.parseInt(process.env.MAX_VIDEO_SIZE_MB || '50', 10),
   REQUIRE_ADMIN_APPROVAL: process.env.REQUIRE_ADMIN_APPROVAL === 'true',
-
-  // Inline ovoz berish tugmasini yoqish (true / false)
   ENABLE_VOTING: process.env.ENABLE_VOTING !== 'false',
-
-  // Video cheklovlari
-  MAX_VIDEO_DURATION_SEC: parseInt(process.env.MAX_VIDEO_DURATION_SEC || '120', 10),
-  MAX_VIDEO_SIZE_MB: parseInt(process.env.MAX_VIDEO_SIZE_MB || '50', 10),
-
-  // Guruhga to'g'ridan-to'g'ri tashlangan videolarni o'chirish
   DELETE_DIRECT_GROUP_VIDEOS: process.env.DELETE_DIRECT_GROUP_VIDEOS !== 'false',
 
-  // Rate limit (bir foydalanuvchi uchun so'rovlar orasidagi minimal vaqt, ms)
   RATE_LIMIT_MS: 1200,
-
-  // Render.com va boshqa hostinglar uchun HTTP port
-  PORT: parseInt(process.env.PORT || '3000', 10),
-
-  // Ma'lumotlar bazasi fayli
-  DB_FILE: path.join(__dirname, 'db.json')
+  PORT: Number.parseInt(process.env.PORT || '3000', 10)
 };
-// ====================================================
+
+const SESSION_SECRET = crypto
+  .createHash('sha256')
+  .update((CONFIG.BOT_TOKEN || 'fallback') + ':' + CONFIG.ADMIN_PASSWORD)
+  .digest();
 
 let botUsername = '';
+let mongoClient = null;
+let collections = null;
+
 const processingUsers = new Set();
 const processingVotes = new Set();
 const userLastAction = new Map();
+const adminInputState = new Map(); // userId -> 'await_mb' | 'await_sec'
 
-// -------------------- XAVFSIZ OB'EKT YORDAMCHILARI --------------------
-function hasOwn(obj, key) {
-  return obj !== null && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, key);
-}
-
-function isValidNumericId(val) {
-  return typeof val === 'string' && /^\d{1,20}$/.test(val);
-}
-
-function isRateLimited(userId) {
-  const key = String(userId);
-  const now = Date.now();
-  const last = userLastAction.get(key) || 0;
-  if (now - last < CONFIG.RATE_LIMIT_MS) {
-    return true;
+// -------------------- MONGODB ULANISHI --------------------
+async function initMongo() {
+  if (!CONFIG.MONGODB_URI) {
+    throw new Error('MONGODB_URI kiritilmagan! .env yoki Render Environment Variables ni tekshiring.');
   }
-  userLastAction.set(key, now);
+  mongoClient = new MongoClient(CONFIG.MONGODB_URI);
+  await mongoClient.connect();
+  const db = mongoClient.db(CONFIG.MONGODB_DB_NAME);
 
-  // Xotira to'lib ketmasligi uchun vaqti-vaqti bilan tozalash
-  if (userLastAction.size > 5000) {
-    userLastAction.forEach(function (ts, k) {
-      if (now - ts > 60000) {
-        userLastAction.delete(k);
-      }
-    });
-  }
-  return false;
-}
-
-// -------------------- MA'LUMOTLAR BAZASI --------------------
-function loadDb() {
-  const defaults = {
-    isOpen: true,
-    counter: 0,
-    participants: {},
-    pending: {},
-    votes: {}
+  collections = {
+    settings: db.collection('settings'),
+    participants: db.collection('participants'),
+    pending: db.collection('pending'),
+    votes: db.collection('votes')
   };
 
-  try {
-    if (fs.existsSync(CONFIG.DB_FILE)) {
-      const raw = fs.readFileSync(CONFIG.DB_FILE, 'utf8');
-      const parsed = JSON.parse(raw);
-      return {
-        isOpen: typeof parsed.isOpen === 'boolean' ? parsed.isOpen : true,
-        counter: typeof parsed.counter === 'number' && parsed.counter >= 0 ? parsed.counter : 0,
-        participants: parsed.participants && typeof parsed.participants === 'object' ? parsed.participants : {},
-        pending: parsed.pending && typeof parsed.pending === 'object' ? parsed.pending : {},
-        votes: parsed.votes && typeof parsed.votes === 'object' ? parsed.votes : {}
-      };
-    }
-  } catch (err) {
-    console.error('Bazani o\'qishda xatolik:', err.message);
-  }
-  return defaults;
-}
+  await collections.participants.createIndex({ userId: 1 }, { unique: true });
+  await collections.participants.createIndex({ number: 1 }, { unique: true });
+  await collections.pending.createIndex({ userId: 1 }, { unique: true });
+  await collections.votes.createIndex({ voterId: 1 }, { unique: true });
+  await collections.votes.createIndex({ participantNumber: 1 });
 
-function saveDb(database) {
-  const tmpFile = CONFIG.DB_FILE + '.tmp';
-  fs.writeFileSync(tmpFile, JSON.stringify(database, null, 2), 'utf8');
-  fs.renameSync(tmpFile, CONFIG.DB_FILE);
-}
-
-const db = loadDb();
-
-// -------------------- TELEGRAM API SO'ROVLARI --------------------
-function tgApi(method, payload, timeoutMs) {
-  const body = JSON.stringify(payload || {});
-  const timeout = timeoutMs || 15000;
-
-  return new Promise(function (resolve, reject) {
-    const options = {
-      hostname: 'api.telegram.org',
-      port: 443,
-      path: '/bot' + CONFIG.BOT_TOKEN + '/' + method,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(body)
+  await collections.settings.updateOne(
+    { _id: 'global' },
+    {
+      $setOnInsert: {
+        isOpen: true,
+        counter: 0,
+        maxDurationSec: CONFIG.DEFAULT_MAX_DURATION_SEC,
+        maxSizeMb: CONFIG.DEFAULT_MAX_SIZE_MB
       }
-    };
+    },
+    { upsert: true }
+  );
 
-    const req = https.request(options, function (res) {
-      let data = '';
-      res.on('data', function (chunk) {
-        data += chunk;
-      });
-      res.on('end', function () {
-        try {
-          const json = JSON.parse(data);
-          if (json.ok) {
-            resolve(json.result);
-          } else {
-            const err = new Error(json.description || 'Telegram API xatoligi');
-            err.errorCode = json.error_code;
-            reject(err);
-          }
-        } catch (parseErr) {
-          reject(new Error('JSON parse xatoligi: ' + parseErr.message));
-        }
-      });
-    });
+  console.log('✅ MongoDB ga muvaffaqiyatli ulandi');
+}
 
-    req.setTimeout(timeout, function () {
-      req.abort();
-      reject(new Error('So\'rov vaqti tugadi (' + method + ')'));
-    });
+async function getSettings() {
+  const doc = await collections.settings.findOne({ _id: 'global' });
+  return {
+    isOpen: doc?.isOpen ?? true,
+    counter: doc?.counter ?? 0,
+    maxDurationSec: doc?.maxDurationSec ?? CONFIG.DEFAULT_MAX_DURATION_SEC,
+    maxSizeMb: doc?.maxSizeMb ?? CONFIG.DEFAULT_MAX_SIZE_MB
+  };
+}
 
-    req.on('error', function (err) {
-      reject(err);
-    });
-
-    req.write(body);
-    req.end();
+// -------------------- TELEGRAM API (NODE 24 NATIVE FETCH) --------------------
+async function tgApi(method, payload, timeoutMs = 15000) {
+  const res = await fetch(`https://api.telegram.org/bot${CONFIG.BOT_TOKEN}/${method}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload ?? {}),
+    signal: AbortSignal.timeout(timeoutMs)
   });
+  const json = await res.json();
+  if (!json.ok) {
+    const err = new Error(json.description || 'Telegram API xatoligi');
+    err.errorCode = json.error_code;
+    throw err;
+  }
+  return json.result;
 }
 
 // -------------------- YORDAMCHI FUNKSIYALAR --------------------
 function isAdmin(userId) {
-  return typeof userId === 'number' && CONFIG.ADMIN_IDS.indexOf(userId) !== -1;
+  return Number.isInteger(userId) && CONFIG.ADMIN_IDS.includes(userId);
+}
+
+function isRateLimited(userId) {
+  const now = Date.now();
+  const last = userLastAction.get(userId) ?? 0;
+  if (now - last < CONFIG.RATE_LIMIT_MS) return true;
+  userLastAction.set(userId, now);
+  if (userLastAction.size > 5000) {
+    for (const [k, ts] of userLastAction.entries()) {
+      if (now - ts > 60000) userLastAction.delete(k);
+    }
+  }
+  return false;
 }
 
 function formatUserName(user) {
   if (!user) return 'Ishtirokchi';
-  const first = user.first_name || '';
-  const last = user.last_name ? ' ' + user.last_name : '';
-  const combined = (first + last).trim();
+  const combined = `${user.first_name ?? ''} ${user.last_name ?? ''}`.trim();
   return (combined || 'Ishtirokchi').slice(0, 64);
 }
 
 function escapeHtml(text) {
-  return String(text)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+  return String(text ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
 }
 
 async function getMissingChannels(userId) {
   const missing = [];
-  const allowed = ['creator', 'administrator', 'member', 'restricted'];
-
-  for (let i = 0; i < CONFIG.CHANNELS.length; i++) {
-    const ch = CONFIG.CHANNELS[i];
+  const allowed = new Set(['creator', 'administrator', 'member', 'restricted']);
+  for (const ch of CONFIG.CHANNELS) {
     try {
-      const member = await tgApi('getChatMember', {
-        chat_id: ch.id,
-        user_id: userId
-      });
-      if (allowed.indexOf(member.status) === -1) {
-        missing.push(ch);
-      }
+      const member = await tgApi('getChatMember', { chat_id: ch.id, user_id: userId });
+      if (!allowed.has(member.status)) missing.push(ch);
     } catch (err) {
-      console.error('Obuna tekshirishda xatolik (' + ch.id + '):', err.message);
+      console.error(`Obuna tekshirishda xatolik (${ch.id}):`, err.message);
       missing.push(ch);
     }
   }
   return missing;
 }
 
-function getSubscribeKeyboard(missingChannels) {
-  const list = missingChannels && missingChannels.length > 0 ? missingChannels : CONFIG.CHANNELS;
-  const rows = [];
-  for (let i = 0; i < list.length; i++) {
-    rows.push([{
-      text: '📢 ' + (list[i].title || 'Kanalga obuna bo\'lish'),
-      url: list[i].url
-    }]);
+function getMainReplyKeyboard(userId) {
+  const keyboard = [
+    [{ text: '🎬 Video yuborish' }, { text: '📊 Mening natijam' }],
+    [{ text: '🏆 Reyting (Top-5)' }, { text: 'ℹ️ Qoidalar' }]
+  ];
+  if (isAdmin(userId)) {
+    keyboard.push([{ text: '⚙️ Admin panel' }]);
   }
+  return {
+    keyboard,
+    resize_keyboard: true,
+    is_persistent: true
+  };
+}
+
+function getSubscribeKeyboard(missingChannels) {
+  const list = missingChannels?.length ? missingChannels : CONFIG.CHANNELS;
+  const rows = list.map((ch) => [{ text: `📢 ${ch.title || 'Kanalga obuna bo\'lish'}`, url: ch.url }]);
   rows.push([{ text: '✅ Obunani tekshirish', callback_data: 'check_sub' }]);
   return { inline_keyboard: rows };
 }
@@ -282,64 +235,116 @@ function getVoteKeyboard(participantNumber, voteCount) {
   if (!CONFIG.ENABLE_VOTING) return undefined;
   return {
     inline_keyboard: [
-      [{ text: '❤️ Ovoz berish (' + voteCount + ')', callback_data: 'vote:' + participantNumber }]
+      [{ text: `❤️ Ovoz berish (${voteCount})`, callback_data: `vote:${participantNumber}` }]
     ]
   };
 }
 
-function countVotesForNumber(num) {
-  let count = 0;
-  const keys = Object.keys(db.votes);
-  for (let i = 0; i < keys.length; i++) {
-    if (db.votes[keys[i]] === num) {
-      count += 1;
-    }
+function buildAdminInlineKeyboard(settings) {
+  const toggleBtn = settings.isOpen
+    ? { text: '🔴 Qabulni yopish', callback_data: 'adm:close' }
+    : { text: '🟢 Qabulni ochish', callback_data: 'adm:open' };
+
+  const rows = [
+    [
+      { text: '📊 Statistika', callback_data: 'adm:stats' },
+      { text: '🏆 Top-10', callback_data: 'adm:top' }
+    ],
+    [
+      { text: `📏 MB limiti (${settings.maxSizeMb} MB)`, callback_data: 'adm:set_mb' },
+      { text: `⏱ Soniya limiti (${settings.maxDurationSec} s)`, callback_data: 'adm:set_sec' }
+    ],
+    [
+      toggleBtn,
+      { text: '⏳ Kutayotganlar', callback_data: 'adm:pending' }
+    ]
+  ];
+
+  if (CONFIG.PUBLIC_URL) {
+    const cleanUrl = CONFIG.PUBLIC_URL.replace(/\/+$/, '');
+    rows.push([{ text: '🌐 Veb Admin Panelni ochish', url: `${cleanUrl}/admin` }]);
   }
-  return count;
+  return { inline_keyboard: rows };
 }
 
-function buildVideoCaption(num, fullName, username, extraCaption) {
-  const unamePart = username ? ' (@' + escapeHtml(username) + ')' : '';
-  let caption = '🎬 <b>Ishtirokchi №' + num + '</b>\n';
-  caption += '👤 ' + escapeHtml(fullName) + unamePart;
+async function sendAdminPanel(chatId) {
+  const settings = await getSettings();
+  const total = await collections.participants.countDocuments();
+  const pendingCount = await collections.pending.countDocuments();
 
-  if (extraCaption && extraCaption.trim()) {
-    const safeExtra = extraCaption.trim().slice(0, 500);
-    caption += '\n\n💬 ' + escapeHtml(safeExtra);
-  }
-  return caption;
+  const text =
+    `⚙️ <b>Admin boshqaruv paneli</b>\n\n` +
+    `📌 Qabul holati: <b>${settings.isOpen ? '🟢 Ochiq' : '🔴 Yopiq'}</b>\n` +
+    `👥 Qatnashchilar: <b>${total} ta</b>\n` +
+    `⏳ Tasdiq kutayotganlar: <b>${pendingCount} ta</b>\n` +
+    `📏 Maksimal hajm: <b>${settings.maxSizeMb} MB</b>\n` +
+    `⏱ Maksimal davomiylik: <b>${settings.maxDurationSec} soniya</b>`;
+
+  await tgApi('sendMessage', {
+    chat_id: chatId,
+    text,
+    parse_mode: 'HTML',
+    reply_markup: buildAdminInlineKeyboard(settings)
+  });
 }
 
 async function publishVideoToGroup(entry) {
-  const nextNumber = db.counter + 1;
-  const caption = buildVideoCaption(nextNumber, entry.name, entry.username, entry.caption);
+  const updated = await collections.settings.findOneAndUpdate(
+    { _id: 'global' },
+    { $inc: { counter: 1 } },
+    { returnDocument: 'after' }
+  );
+  const nextNumber = updated.counter;
+
+  const unamePart = entry.username ? ` (@${escapeHtml(entry.username)})` : '';
+  let caption = `🎬 <b>Ishtirokchi №${nextNumber}</b>\n👤 ${escapeHtml(entry.name)}${unamePart}`;
+  if (entry.caption?.trim()) {
+    caption += `\n\n💬 ${escapeHtml(entry.caption.trim().slice(0, 500))}`;
+  }
 
   const payload = {
     chat_id: CONFIG.GROUP_ID,
     video: entry.fileId,
-    caption: caption,
+    caption,
     parse_mode: 'HTML'
   };
   const kb = getVoteKeyboard(nextNumber, 0);
-  if (kb) {
-    payload.reply_markup = kb;
-  }
+  if (kb) payload.reply_markup = kb;
 
   const sentMsg = await tgApi('sendVideo', payload);
 
-  db.counter = nextNumber;
-  db.participants[String(entry.userId)] = {
+  await collections.participants.insertOne({
     number: nextNumber,
     userId: entry.userId,
     name: entry.name,
     username: entry.username || null,
     fileId: entry.fileId,
     groupMessageId: sentMsg.message_id,
-    submittedAt: new Date().toISOString()
-  };
-  saveDb(db);
+    submittedAt: new Date()
+  });
 
   return nextNumber;
+}
+
+async function getTopParticipants(limit = 5) {
+  const participants = await collections.participants.find({}).toArray();
+  if (participants.length === 0) return [];
+
+  const voteAgg = await collections.votes.aggregate([
+    { $group: { _id: '$participantNumber', count: { $sum: 1 } } }
+  ]).toArray();
+  const voteMap = new Map(voteAgg.map((v) => [v._id, v.count]));
+
+  return participants
+    .map((p) => ({
+      number: p.number,
+      name: p.name,
+      username: p.username,
+      userId: p.userId,
+      votes: voteMap.get(p.number) ?? 0
+    }))
+    .sort((a, b) => b.votes - a.votes || a.number - b.number)
+    .slice(0, limit);
 }
 
 // -------------------- LICHKA XABARLARINI QAYTA ISHLASH --------------------
@@ -348,156 +353,198 @@ async function handlePrivateMessage(msg) {
   if (!user || user.is_bot) return;
 
   const userId = user.id;
-  const key = String(userId);
   const chatId = msg.chat.id;
-  const text = (msg.text || '').trim();
+  const text = (msg.text ?? '').trim();
 
-  if (!isAdmin(userId) && isRateLimited(userId)) {
-    return;
+  if (!isAdmin(userId) && isRateLimited(userId)) return;
+
+  // Admin kiritish holati (MB yoki soniya kutilayotganda)
+  if (isAdmin(userId) && adminInputState.has(userId) && text && !text.startsWith('/')) {
+    const mode = adminInputState.get(userId);
+    if (text === '❌ Bekor qilish') {
+      adminInputState.delete(userId);
+      await tgApi('sendMessage', {
+        chat_id: chatId,
+        text: 'Bekor qilindi.',
+        reply_markup: getMainReplyKeyboard(userId)
+      });
+      return;
+    }
+
+    const num = Number.parseInt(text, 10);
+    if (mode === 'await_mb') {
+      if (!Number.isInteger(num) || num < 1 || num > 2000) {
+        await tgApi('sendMessage', { chat_id: chatId, text: '⚠️ 1 dan 2000 gacha butun son kiriting (MB):' });
+        return;
+      }
+      await collections.settings.updateOne({ _id: 'global' }, { $set: { maxSizeMb: num } });
+      adminInputState.delete(userId);
+      await tgApi('sendMessage', {
+        chat_id: chatId,
+        text: `✅ Maksimal video hajmi <b>${num} MB</b> qilib belgilandi.`,
+        parse_mode: 'HTML',
+        reply_markup: getMainReplyKeyboard(userId)
+      });
+      return;
+    }
+
+    if (mode === 'await_sec') {
+      if (!Number.isInteger(num) || num < 5 || num > 3600) {
+        await tgApi('sendMessage', { chat_id: chatId, text: '⚠️ 5 dan 3600 gacha butun son kiriting (soniya):' });
+        return;
+      }
+      await collections.settings.updateOne({ _id: 'global' }, { $set: { maxDurationSec: num } });
+      adminInputState.delete(userId);
+      await tgApi('sendMessage', {
+        chat_id: chatId,
+        text: `✅ Maksimal video davomiyligi <b>${num} soniya</b> qilib belgilandi.`,
+        parse_mode: 'HTML',
+        reply_markup: getMainReplyKeyboard(userId)
+      });
+      return;
+    }
   }
 
-  // /id buyrug'i
+  // /id
   if (text === '/id') {
     await tgApi('sendMessage', {
       chat_id: chatId,
-      text: 'Sizning Telegram ID raqamingiz: <code>' + userId + '</code>',
+      text: `Sizning Telegram ID raqamingiz: <code>${userId}</code>`,
       parse_mode: 'HTML'
     });
     return;
   }
 
-  // Admin buyruqlari
-  if (text === '/stats') {
+  // Admin panel tugmasi yoki /admin
+  if (text === '⚙️ Admin panel' || text === '/admin') {
     if (!isAdmin(userId)) {
-      await tgApi('sendMessage', { chat_id: chatId, text: '⛔ Bu buyruq faqat adminlar uchun.' });
+      await tgApi('sendMessage', { chat_id: chatId, text: '⛔ Bu bo\'lim faqat adminlar uchun.' });
       return;
     }
-    const keys = Object.keys(db.participants);
-    const pendingCount = Object.keys(db.pending).length;
-    const voteCount = Object.keys(db.votes).length;
-
-    let info = '📊 <b>Tanlov statistikasi</b>\n\n';
-    info += '📌 Qabul holati: <b>' + (db.isOpen ? '🟢 Ochiq' : '🔴 Yopiq') + '</b>\n';
-    info += '👥 Jami qatnashchilar: <b>' + keys.length + ' ta</b>\n';
-    info += '⏳ Tasdiq kutayotganlar: <b>' + pendingCount + ' ta</b>\n';
-    info += '❤️ Jami ovozlar: <b>' + voteCount + ' ta</b>\n';
-    info += '🔢 Oxirgi tartib raqami: <b>№' + db.counter + '</b>\n';
-
-    if (keys.length > 0) {
-      const recent = keys
-        .map(function (k) { return db.participants[k]; })
-        .sort(function (a, b) { return b.number - a.number; })
-        .slice(0, 5);
-      info += '\n<b>Oxirgi yuborilganlar:</b>\n';
-      for (let i = 0; i < recent.length; i++) {
-        const p = recent[i];
-        const uname = p.username ? ' (@' + escapeHtml(p.username) + ')' : '';
-        info += '• №' + p.number + ' — ' + escapeHtml(p.name) + uname + ' [<code>' + p.userId + '</code>]\n';
-      }
-    }
-
-    await tgApi('sendMessage', { chat_id: chatId, text: info, parse_mode: 'HTML' });
+    await sendAdminPanel(chatId);
     return;
   }
 
-  if (text === '/top') {
-    if (!isAdmin(userId)) {
-      await tgApi('sendMessage', { chat_id: chatId, text: '⛔ Bu buyruq faqat adminlar uchun.' });
+  // Admin komandalari
+  if (text.startsWith('/set_mb ') && isAdmin(userId)) {
+    const val = Number.parseInt(text.slice(8).trim(), 10);
+    if (!Number.isInteger(val) || val < 1 || val > 2000) {
+      await tgApi('sendMessage', { chat_id: chatId, text: '⚠️ Masalan: <code>/set_mb 50</code>', parse_mode: 'HTML' });
       return;
     }
-    const keys = Object.keys(db.participants);
-    if (keys.length === 0) {
-      await tgApi('sendMessage', { chat_id: chatId, text: 'Hali birorta ham ishtirokchi yo\'q.' });
-      return;
-    }
-    const ranked = keys
-      .map(function (k) {
-        const p = db.participants[k];
-        return {
-          number: p.number,
-          name: p.name,
-          username: p.username,
-          votes: countVotesForNumber(p.number)
-        };
-      })
-      .sort(function (a, b) { return b.votes - a.votes || a.number - b.number; })
-      .slice(0, 10);
-
-    let out = '🏆 <b>Eng ko\'p ovoz olganlar (Top-10)</b>\n\n';
-    for (let i = 0; i < ranked.length; i++) {
-      const r = ranked[i];
-      const uname = r.username ? ' (@' + escapeHtml(r.username) + ')' : '';
-      out += (i + 1) + '. <b>№' + r.number + '</b> — ' + escapeHtml(r.name) + uname + ' — ❤️ <b>' + r.votes + '</b>\n';
-    }
-    await tgApi('sendMessage', { chat_id: chatId, text: out, parse_mode: 'HTML' });
+    await collections.settings.updateOne({ _id: 'global' }, { $set: { maxSizeMb: val } });
+    await tgApi('sendMessage', { chat_id: chatId, text: `✅ Video hajmi limiti: <b>${val} MB</b>`, parse_mode: 'HTML' });
     return;
   }
 
-  if (text === '/close' && isAdmin(userId)) {
-    db.isOpen = false;
-    saveDb(db);
-    await tgApi('sendMessage', { chat_id: chatId, text: '🔴 Video qabul qilish to\'xtatildi.' });
-    return;
-  }
-
-  if (text === '/open' && isAdmin(userId)) {
-    db.isOpen = true;
-    saveDb(db);
-    await tgApi('sendMessage', { chat_id: chatId, text: '🟢 Video qabul qilish ochildi.' });
-    return;
-  }
-
-  if (text.indexOf('/reset_user ') === 0 && isAdmin(userId)) {
-    const targetId = text.slice('/reset_user '.length).trim();
-    if (!isValidNumericId(targetId)) {
-      await tgApi('sendMessage', { chat_id: chatId, text: '⚠️ Noto\'g\'ri user ID formati. Masalan: <code>/reset_user 123456789</code>', parse_mode: 'HTML' });
+  if (text.startsWith('/set_sec ') && isAdmin(userId)) {
+    const val = Number.parseInt(text.slice(9).trim(), 10);
+    if (!Number.isInteger(val) || val < 5 || val > 3600) {
+      await tgApi('sendMessage', { chat_id: chatId, text: '⚠️ Masalan: <code>/set_sec 90</code>', parse_mode: 'HTML' });
       return;
     }
-    let changed = false;
-    if (hasOwn(db.participants, targetId)) {
-      delete db.participants[targetId];
-      changed = true;
+    await collections.settings.updateOne({ _id: 'global' }, { $set: { maxDurationSec: val } });
+    await tgApi('sendMessage', { chat_id: chatId, text: `✅ Video davomiylik limiti: <b>${val} soniya</b>`, parse_mode: 'HTML' });
+    return;
+  }
+
+  if (text.startsWith('/reset_user ') && isAdmin(userId)) {
+    const targetStr = text.slice(12).trim();
+    if (!/^\d{1,20}$/.test(targetStr)) {
+      await tgApi('sendMessage', { chat_id: chatId, text: '⚠️ Noto\'g\'ri ID. Masalan: <code>/reset_user 123456789</code>', parse_mode: 'HTML' });
+      return;
     }
-    if (hasOwn(db.pending, targetId)) {
-      delete db.pending[targetId];
-      changed = true;
-    }
-    if (changed) {
-      saveDb(db);
-      await tgApi('sendMessage', {
-        chat_id: chatId,
-        text: '✅ Foydalanuvchi (<code>' + targetId + '</code>) limiti tozalandi.',
-        parse_mode: 'HTML'
-      });
+    const targetId = Number.parseInt(targetStr, 10);
+    const resP = await collections.participants.deleteOne({ userId: targetId });
+    const resPend = await collections.pending.deleteOne({ userId: targetId });
+    if (resP.deletedCount > 0 || resPend.deletedCount > 0) {
+      await tgApi('sendMessage', { chat_id: chatId, text: `✅ <code>${targetId}</code> limiti tozalandi.`, parse_mode: 'HTML' });
     } else {
       await tgApi('sendMessage', { chat_id: chatId, text: '⚠️ Bunday ID li qatnashchi topilmadi.' });
     }
     return;
   }
 
-  // /start buyrug'i
-  if (text.indexOf('/start') === 0) {
-    if (hasOwn(db.participants, key)) {
+  // Foydalanuvchi menyu tugmalari
+  if (text === '📊 Mening natijam') {
+    const p = await collections.participants.findOne({ userId });
+    if (!p) {
+      const pend = await collections.pending.findOne({ userId });
       await tgApi('sendMessage', {
         chat_id: chatId,
-        text: '✅ Siz allaqachon video yuborgansiz!\nSizning guruhdagi tartib raqamingiz: <b>№' + db.participants[key].number + '</b>',
-        parse_mode: 'HTML'
+        text: pend
+          ? '⏳ Videongiz hozirda admin tasdig\'ini kutmoqda.'
+          : 'Siz hali video yubormagansiz. «🎬 Video yuborish» tugmasini bosing.',
+        reply_markup: getMainReplyKeyboard(userId)
+      });
+      return;
+    }
+    const voteCount = await collections.votes.countDocuments({ participantNumber: p.number });
+    await tgApi('sendMessage', {
+      chat_id: chatId,
+      text: `🎬 Sizning tartib raqamingiz: <b>№${p.number}</b>\n❤️ Ovozlar soni: <b>${voteCount} ta</b>`,
+      parse_mode: 'HTML',
+      reply_markup: getMainReplyKeyboard(userId)
+    });
+    return;
+  }
+
+  if (text === '🏆 Reyting (Top-5)') {
+    const top = await getTopParticipants(5);
+    if (top.length === 0) {
+      await tgApi('sendMessage', { chat_id: chatId, text: 'Hali ishtirokchilar yo\'q.' });
+      return;
+    }
+    let out = '🏆 <b>Eng ko\'p ovoz olganlar (Top-5)</b>\n\n';
+    top.forEach((r, idx) => {
+      const uname = r.username ? ` (@${escapeHtml(r.username)})` : '';
+      out += `${idx + 1}. <b>№${r.number}</b> — ${escapeHtml(r.name)}${uname} — ❤️ <b>${r.votes}</b>\n`;
+    });
+    await tgApi('sendMessage', { chat_id: chatId, text: out, parse_mode: 'HTML' });
+    return;
+  }
+
+  if (text === 'ℹ️ Qoidalar') {
+    const settings = await getSettings();
+    const rules =
+      `ℹ️ <b>Tanlov qoidalari</b>\n\n` +
+      `• Har bir ishtirokchi faqat <b>1 ta</b> video yubora oladi.\n` +
+      `• Video davomiyligi: ko'pi bilan <b>${settings.maxDurationSec} soniya</b>.\n` +
+      `• Video hajmi: ko'pi bilan <b>${settings.maxSizeMb} MB</b>.\n` +
+      `• Kanalga obuna bo'lish majburiy.`;
+    await tgApi('sendMessage', { chat_id: chatId, text: rules, parse_mode: 'HTML' });
+    return;
+  }
+
+  // /start yoki "🎬 Video yuborish"
+  if (text.startsWith('/start') || text === '🎬 Video yuborish') {
+    const existing = await collections.participants.findOne({ userId });
+    if (existing) {
+      await tgApi('sendMessage', {
+        chat_id: chatId,
+        text: `✅ Siz allaqachon video yuborgansiz!\nSizning guruhdagi tartib raqamingiz: <b>№${existing.number}</b>`,
+        parse_mode: 'HTML',
+        reply_markup: getMainReplyKeyboard(userId)
       });
       return;
     }
 
-    if (hasOwn(db.pending, key)) {
+    const pend = await collections.pending.findOne({ userId });
+    if (pend) {
       await tgApi('sendMessage', {
         chat_id: chatId,
-        text: '⏳ Videongiz hozirda admin tasdig\'ini kutmoqda.'
+        text: '⏳ Videongiz hozirda admin tasdig\'ini kutmoqda.',
+        reply_markup: getMainReplyKeyboard(userId)
       });
       return;
     }
 
-    if (!db.isOpen) {
+    const settings = await getSettings();
+    if (!settings.isOpen) {
       await tgApi('sendMessage', {
         chat_id: chatId,
-        text: '🔴 Hozirda video qabul qilish yakunlangan.'
+        text: '🔴 Hozirda video qabul qilish yakunlangan.',
+        reply_markup: getMainReplyKeyboard(userId)
       });
       return;
     }
@@ -506,7 +553,7 @@ async function handlePrivateMessage(msg) {
     if (missing.length > 0) {
       await tgApi('sendMessage', {
         chat_id: chatId,
-        text: '👋 Assalomu alaykum!\n\nVideo yuborish uchun avval quyidagi kanal(lar)ga obuna bo\'ling va «Obunani tekshirish» tugmasini bosing:',
+        text: '👋 Assalomu alaykum!\n\nVideo yuborish uchun avval kanal(lar)ga obuna bo\'ling va «Obunani tekshirish» tugmasini bosing:',
         reply_markup: getSubscribeKeyboard(missing)
       });
       return;
@@ -514,44 +561,41 @@ async function handlePrivateMessage(msg) {
 
     await tgApi('sendMessage', {
       chat_id: chatId,
-      text: '✅ Obuna tasdiqlandi!\n\nEndi menga <b>1 ta video</b> yuboring (maksimal ' + CONFIG.MAX_VIDEO_DURATION_SEC + ' soniya, ' + CONFIG.MAX_VIDEO_SIZE_MB + ' MB gacha).',
-      parse_mode: 'HTML'
+      text: `✅ Obuna tasdiqlandi!\n\nEndi menga <b>1 ta video</b> yuboring (maksimal <b>${settings.maxDurationSec} soniya</b>, <b>${settings.maxSizeMb} MB</b> gacha).`,
+      parse_mode: 'HTML',
+      reply_markup: getMainReplyKeyboard(userId)
     });
     return;
   }
 
   // Video qabul qilish
   if (msg.video) {
-    if (processingUsers.has(key)) return;
-    processingUsers.add(key);
+    if (processingUsers.has(userId)) return;
+    processingUsers.add(userId);
 
     try {
-      if (!db.isOpen) {
-        await tgApi('sendMessage', {
-          chat_id: chatId,
-          text: '🔴 Video qabul qilish yopilgan.'
-        });
+      const settings = await getSettings();
+      if (!settings.isOpen) {
+        await tgApi('sendMessage', { chat_id: chatId, text: '🔴 Video qabul qilish yopilgan.' });
         return;
       }
 
-      if (hasOwn(db.participants, key)) {
+      const existing = await collections.participants.findOne({ userId });
+      if (existing) {
         await tgApi('sendMessage', {
           chat_id: chatId,
-          text: '❌ Har bir ishtirokchi faqat <b>1 ta</b> video yubora oladi.\nSizning tartib raqamingiz: <b>№' + db.participants[key].number + '</b>',
+          text: `❌ Har bir ishtirokchi faqat <b>1 ta</b> video yubora oladi.\nSizning tartib raqamingiz: <b>№${existing.number}</b>`,
           parse_mode: 'HTML'
         });
         return;
       }
 
-      if (hasOwn(db.pending, key)) {
-        await tgApi('sendMessage', {
-          chat_id: chatId,
-          text: '⏳ Siz yuborgan video admin tasdig\'ini kutmoqda. Iltimos, kuting.'
-        });
+      const pend = await collections.pending.findOne({ userId });
+      if (pend) {
+        await tgApi('sendMessage', { chat_id: chatId, text: '⏳ Videongiz admin tasdig\'ini kutmoqda.' });
         return;
       }
 
-      // Obuna tekshiruvi
       const missing = await getMissingChannels(userId);
       if (missing.length > 0) {
         await tgApi('sendMessage', {
@@ -562,65 +606,61 @@ async function handlePrivateMessage(msg) {
         return;
       }
 
-      // Video davomiyligi va hajmi tekshiruvi
-      const duration = msg.video.duration || 0;
-      const fileSize = msg.video.file_size || 0;
-      const maxBytes = CONFIG.MAX_VIDEO_SIZE_MB * 1024 * 1024;
+      const duration = msg.video.duration ?? 0;
+      const fileSize = msg.video.file_size ?? 0;
+      const maxBytes = settings.maxSizeMb * 1024 * 1024;
 
-      if (duration > CONFIG.MAX_VIDEO_DURATION_SEC) {
+      if (duration > settings.maxDurationSec) {
         await tgApi('sendMessage', {
           chat_id: chatId,
-          text: '⚠️ Video juda uzun (' + duration + ' soniya). Maksimal ruxsat etilgan davomiylik: <b>' + CONFIG.MAX_VIDEO_DURATION_SEC + ' soniya</b>.',
+          text: `⚠️ Video juda uzun (${duration} soniya). Maksimal ruxsat: <b>${settings.maxDurationSec} soniya</b>.`,
           parse_mode: 'HTML'
         });
         return;
       }
 
       if (fileSize > maxBytes) {
+        const sizeMb = (fileSize / (1024 * 1024)).toFixed(1);
         await tgApi('sendMessage', {
           chat_id: chatId,
-          text: '⚠️ Video hajmi juda katta. Maksimal hajm: <b>' + CONFIG.MAX_VIDEO_SIZE_MB + ' MB</b>.',
+          text: `⚠️ Video hajmi juda katta (${sizeMb} MB). Maksimal ruxsat: <b>${settings.maxSizeMb} MB</b>.`,
           parse_mode: 'HTML'
         });
         return;
       }
 
-      const fullName = formatUserName(user);
       const entry = {
-        userId: userId,
-        name: fullName,
+        userId,
+        name: formatUserName(user),
         username: user.username || null,
         fileId: msg.video.file_id,
         caption: msg.caption || '',
-        submittedAt: new Date().toISOString()
+        submittedAt: new Date()
       };
 
       if (CONFIG.REQUIRE_ADMIN_APPROVAL) {
-        db.pending[key] = entry;
-        saveDb(db);
+        await collections.pending.insertOne(entry);
+        const modCaption =
+          `🆕 <b>Yangi video tasdiq kutmoqda</b>\n` +
+          `👤 ${escapeHtml(entry.name)}${entry.username ? ` (@${escapeHtml(entry.username)})` : ''}\n` +
+          `🆔 <code>${userId}</code>` +
+          (entry.caption ? `\n\n💬 ${escapeHtml(entry.caption.slice(0, 400))}` : '');
 
-        const modCaption = '🆕 <b>Yangi video tasdiq kutmoqda</b>\n' +
-          '👤 ' + escapeHtml(fullName) + (entry.username ? ' (@' + escapeHtml(entry.username) + ')' : '') +
-          '\n🆔 <code>' + userId + '</code>' +
-          (entry.caption ? '\n\n💬 ' + escapeHtml(entry.caption.slice(0, 400)) : '');
-
-        const modKeyboard = {
+        const modKb = {
           inline_keyboard: [[
-            { text: '✅ Tasdiqlash', callback_data: 'mod_approve:' + userId },
-            { text: '❌ Rad etish', callback_data: 'mod_reject:' + userId }
+            { text: '✅ Tasdiqlash', callback_data: `mod_approve:${userId}` },
+            { text: '❌ Rad etish', callback_data: `mod_reject:${userId}` }
           ]]
         };
 
-        for (let i = 0; i < CONFIG.ADMIN_IDS.length; i++) {
+        for (const admId of CONFIG.ADMIN_IDS) {
           tgApi('sendVideo', {
-            chat_id: CONFIG.ADMIN_IDS[i],
+            chat_id: admId,
             video: entry.fileId,
             caption: modCaption,
             parse_mode: 'HTML',
-            reply_markup: modKeyboard
-          }).catch(function (e) {
-            console.error('Adminga video yuborishda xatolik:', e.message);
-          });
+            reply_markup: modKb
+          }).catch((e) => console.error('Adminga yuborishda xatolik:', e.message));
         }
 
         await tgApi('sendMessage', {
@@ -631,106 +671,83 @@ async function handlePrivateMessage(msg) {
         const assignedNum = await publishVideoToGroup(entry);
         await tgApi('sendMessage', {
           chat_id: chatId,
-          text: '🎉 Videongiz qabul qilindi va guruhga <b>№' + assignedNum + '</b> raqami bilan joylandi!',
-          parse_mode: 'HTML'
+          text: `🎉 Videongiz qabul qilindi va guruhga <b>№${assignedNum}</b> raqami bilan joylandi!`,
+          parse_mode: 'HTML',
+          reply_markup: getMainReplyKeyboard(userId)
         });
       }
     } catch (err) {
       console.error('Videoni qayta ishlashda xatolik:', err.message);
       await tgApi('sendMessage', {
         chat_id: chatId,
-        text: '⚠️ Xatolik yuz berdi. Iltimos, birozdan so\'ng qayta urinib ko\'ring.'
-      }).catch(function () {});
+        text: '⚠️ Xatolik yuz berdi. Birozdan so\'ng qayta urinib ko\'ring.'
+      }).catch(() => {});
     } finally {
-      processingUsers.delete(key);
+      processingUsers.delete(userId);
     }
     return;
   }
 
-  // Boshqa turdagi xabarlar
   await tgApi('sendMessage', {
     chat_id: chatId,
-    text: '📹 Iltimos, faqat <b>video</b> yuboring (har bir ishtirokchiga 1 ta video limiti mavjud).',
-    parse_mode: 'HTML'
+    text: '📹 Video yuborish uchun pastdagi tugmalardan foydalaning yoki to\'g\'ridan-to\'g\'ri video tashlang.',
+    reply_markup: getMainReplyKeyboard(userId)
   });
 }
 
 // -------------------- GURUH XABARLARI --------------------
 async function handleGroupMessage(msg) {
   const chatId = msg.chat.id;
-  const text = (msg.text || '').trim();
+  const text = (msg.text ?? '').trim();
 
-  if (text === '/id' || (botUsername && text === '/id@' + botUsername)) {
+  if (text === '/id' || (botUsername && text === `/id@${botUsername}`)) {
     await tgApi('sendMessage', {
       chat_id: chatId,
-      text: 'Guruh ID: <code>' + chatId + '</code>',
+      text: `Guruh ID: <code>${chatId}</code>`,
       parse_mode: 'HTML',
       reply_to_message_id: msg.message_id
     });
     return;
   }
 
-  if (text === '/stats' || (botUsername && text === '/stats@' + botUsername)) {
-    if (msg.from && isAdmin(msg.from.id)) {
-      const total = Object.keys(db.participants).length;
-      await tgApi('sendMessage', {
-        chat_id: chatId,
-        text: '📊 Jami qatnashchilar: <b>' + total + ' ta</b> (oxirgi raqam: <b>№' + db.counter + '</b>)',
-        parse_mode: 'HTML',
-        reply_to_message_id: msg.message_id
-      });
-    }
-    return;
-  }
-
   if (CONFIG.DELETE_DIRECT_GROUP_VIDEOS && String(chatId) === String(CONFIG.GROUP_ID) && msg.video) {
     if (msg.from && !msg.from.is_bot && !isAdmin(msg.from.id)) {
-      tgApi('deleteMessage', {
-        chat_id: chatId,
-        message_id: msg.message_id
-      }).catch(function (err) {
-        console.error('Guruhdagi videoni o\'chirishda xatolik:', err.message);
-      });
+      tgApi('deleteMessage', { chat_id: chatId, message_id: msg.message_id })
+        .catch((err) => console.error('Videoni o\'chirishda xatolik:', err.message));
 
       const mention = msg.from.username
-        ? '@' + escapeHtml(msg.from.username)
+        ? `@${escapeHtml(msg.from.username)}`
         : escapeHtml(formatUserName(msg.from));
-      const botLink = botUsername ? ' (@' + botUsername + ')' : '';
+      const botLink = botUsername ? ` (@${botUsername})` : '';
 
       const warn = await tgApi('sendMessage', {
         chat_id: chatId,
-        text: '⚠️ ' + mention + ', videoni guruhga emas, bot lichkasiga' + botLink + ' yuboring!',
+        text: `⚠️ ${mention}, videoni guruhga emas, bot lichkasiga${botLink} yuboring!`,
         parse_mode: 'HTML'
-      }).catch(function () { return null; });
+      }).catch(() => null);
 
-      if (warn && warn.message_id) {
-        setTimeout(function () {
-          tgApi('deleteMessage', {
-            chat_id: chatId,
-            message_id: warn.message_id
-          }).catch(function () {});
+      if (warn?.message_id) {
+        setTimeout(() => {
+          tgApi('deleteMessage', { chat_id: chatId, message_id: warn.message_id }).catch(() => {});
         }, 15000);
       }
     }
   }
 }
 
-// -------------------- TUGMA BOSILISHLARI (CALLBACK) --------------------
+// -------------------- CALLBACK QUERY --------------------
 async function handleCallbackQuery(query) {
   const user = query.from;
   if (!user || user.is_bot) return;
 
-  const data = String(query.data || '');
+  const data = String(query.data ?? '');
   const userId = user.id;
-  const userKey = String(userId);
 
-  // Obunani tekshirish tugmasi
   if (data === 'check_sub') {
     if (isRateLimited(userId)) {
-      await tgApi('answerCallbackQuery', { callback_query_id: query.id, text: '⏳ Biroz kuting...' }).catch(function () {});
+      await tgApi('answerCallbackQuery', { callback_query_id: query.id, text: '⏳ Biroz kuting...' }).catch(() => {});
       return;
     }
-
     const missing = await getMissingChannels(userId);
     if (missing.length > 0) {
       await tgApi('answerCallbackQuery', {
@@ -740,35 +757,109 @@ async function handleCallbackQuery(query) {
       });
       return;
     }
-
-    await tgApi('answerCallbackQuery', {
-      callback_query_id: query.id,
-      text: '✅ Obuna tasdiqlandi!'
-    });
-
-    const existing = hasOwn(db.participants, userKey) ? db.participants[userKey] : null;
+    await tgApi('answerCallbackQuery', { callback_query_id: query.id, text: '✅ Obuna tasdiqlandi!' });
+    const settings = await getSettings();
+    const existing = await collections.participants.findOne({ userId });
     const replyText = existing
-      ? '✅ Obuna tasdiqlandi! Siz allaqachon <b>№' + existing.number + '</b> raqami bilan video yuborgansiz.'
-      : '✅ Obuna tasdiqlandi!\n\nEndi menga <b>1 ta video</b> yuboring. Men uni guruhga raqamlab joylayman.';
+      ? `✅ Obuna tasdiqlandi! Siz allaqachon <b>№${existing.number}</b> raqami bilan video yuborgansiz.`
+      : `✅ Obuna tasdiqlandi!\n\nEndi menga <b>1 ta video</b> yuboring (maksimal <b>${settings.maxDurationSec} soniya</b>, <b>${settings.maxSizeMb} MB</b>).`;
 
     if (query.message) {
       await tgApi('sendMessage', {
         chat_id: query.message.chat.id,
         text: replyText,
+        parse_mode: 'HTML',
+        reply_markup: getMainReplyKeyboard(userId)
+      });
+    }
+    return;
+  }
+
+  // Admin panel tugmalari
+  if (data.startsWith('adm:')) {
+    if (!isAdmin(userId)) {
+      await tgApi('answerCallbackQuery', { callback_query_id: query.id, text: '⛔ Ruxsat yo\'q!', show_alert: true });
+      return;
+    }
+    const action = data.slice(4);
+    await tgApi('answerCallbackQuery', { callback_query_id: query.id }).catch(() => {});
+
+    if (action === 'stats') {
+      const settings = await getSettings();
+      const total = await collections.participants.countDocuments();
+      const pendingCount = await collections.pending.countDocuments();
+      const voteCount = await collections.votes.countDocuments();
+      await tgApi('sendMessage', {
+        chat_id: query.message.chat.id,
+        text:
+          `📊 <b>Statistika</b>\n\n` +
+          `📌 Holat: <b>${settings.isOpen ? '🟢 Ochiq' : '🔴 Yopiq'}</b>\n` +
+          `👥 Qatnashchilar: <b>${total} ta</b>\n` +
+          `⏳ Kutayotganlar: <b>${pendingCount} ta</b>\n` +
+          `❤️ Ovozlar: <b>${voteCount} ta</b>\n` +
+          `📏 Video limiti: <b>${settings.maxSizeMb} MB / ${settings.maxDurationSec} soniya</b>`,
+        parse_mode: 'HTML'
+      });
+    } else if (action === 'top') {
+      const top = await getTopParticipants(10);
+      if (top.length === 0) {
+        await tgApi('sendMessage', { chat_id: query.message.chat.id, text: 'Hali ishtirokchilar yo\'q.' });
+        return;
+      }
+      let out = '🏆 <b>Top-10 ishtirokchi</b>\n\n';
+      top.forEach((r, idx) => {
+        const uname = r.username ? ` (@${escapeHtml(r.username)})` : '';
+        out += `${idx + 1}. <b>№${r.number}</b> — ${escapeHtml(r.name)}${uname} — ❤️ <b>${r.votes}</b>\n`;
+      });
+      await tgApi('sendMessage', { chat_id: query.message.chat.id, text: out, parse_mode: 'HTML' });
+    } else if (action === 'open' || action === 'close') {
+      const isOpen = action === 'open';
+      await collections.settings.updateOne({ _id: 'global' }, { $set: { isOpen } });
+      const settings = await getSettings();
+      await tgApi('editMessageReplyMarkup', {
+        chat_id: query.message.chat.id,
+        message_id: query.message.message_id,
+        reply_markup: buildAdminInlineKeyboard(settings)
+      }).catch(() => {});
+      await tgApi('sendMessage', {
+        chat_id: query.message.chat.id,
+        text: isOpen ? '🟢 Video qabul qilish ochildi.' : '🔴 Video qabul qilish yopildi.'
+      });
+    } else if (action === 'set_mb') {
+      adminInputState.set(userId, 'await_mb');
+      await tgApi('sendMessage', {
+        chat_id: query.message.chat.id,
+        text: '📏 Yangi maksimal video hajmini <b>MB</b> da kiriting (masalan: <code>30</code>):',
+        parse_mode: 'HTML',
+        reply_markup: { keyboard: [[{ text: '❌ Bekor qilish' }]], resize_keyboard: true, one_time_keyboard: true }
+      });
+    } else if (action === 'set_sec') {
+      adminInputState.set(userId, 'await_sec');
+      await tgApi('sendMessage', {
+        chat_id: query.message.chat.id,
+        text: '⏱ Yangi maksimal video davomiyligini <b>soniyada</b> kiriting (masalan: <code>90</code>):',
+        parse_mode: 'HTML',
+        reply_markup: { keyboard: [[{ text: '❌ Bekor qilish' }]], resize_keyboard: true, one_time_keyboard: true }
+      });
+    } else if (action === 'pending') {
+      const pendCount = await collections.pending.countDocuments();
+      await tgApi('sendMessage', {
+        chat_id: query.message.chat.id,
+        text: `⏳ Hozirda tasdiq kutayotgan videolar soni: <b>${pendCount} ta</b>.`,
         parse_mode: 'HTML'
       });
     }
     return;
   }
 
-  // Ovoz berish tugmasi
-  if (data.indexOf('vote:') === 0 && CONFIG.ENABLE_VOTING) {
-    const numStr = data.slice('vote:'.length);
+  // Ovoz berish
+  if (data.startsWith('vote:') && CONFIG.ENABLE_VOTING) {
+    const numStr = data.slice(5);
     if (!/^\d{1,10}$/.test(numStr)) return;
-    const targetNum = parseInt(numStr, 10);
+    const targetNum = Number.parseInt(numStr, 10);
 
-    if (processingVotes.has(userKey)) return;
-    processingVotes.add(userKey);
+    if (processingVotes.has(userId)) return;
+    processingVotes.add(userId);
 
     try {
       if (isRateLimited(userId)) {
@@ -786,22 +877,26 @@ async function handleCallbackQuery(query) {
         return;
       }
 
-      if (hasOwn(db.votes, userKey)) {
+      const existingVote = await collections.votes.findOne({ voterId: userId });
+      if (existingVote) {
         await tgApi('answerCallbackQuery', {
           callback_query_id: query.id,
-          text: 'Siz allaqachon №' + db.votes[userKey] + ' ga ovoz bergansiz!',
+          text: `Siz allaqachon №${existingVote.participantNumber} ga ovoz bergansiz!`,
           show_alert: true
         });
         return;
       }
 
-      db.votes[userKey] = targetNum;
-      saveDb(db);
+      await collections.votes.insertOne({
+        voterId: userId,
+        participantNumber: targetNum,
+        votedAt: new Date()
+      });
 
-      const newCount = countVotesForNumber(targetNum);
+      const newCount = await collections.votes.countDocuments({ participantNumber: targetNum });
       await tgApi('answerCallbackQuery', {
         callback_query_id: query.id,
-        text: '❤️ №' + targetNum + ' ga ovozingiz qabul qilindi!'
+        text: `❤️ №${targetNum} ga ovozingiz qabul qilindi!`
       });
 
       if (query.message) {
@@ -809,61 +904,51 @@ async function handleCallbackQuery(query) {
           chat_id: query.message.chat.id,
           message_id: query.message.message_id,
           reply_markup: getVoteKeyboard(targetNum, newCount)
-        }).catch(function () {});
+        }).catch(() => {});
       }
     } finally {
-      processingVotes.delete(userKey);
+      processingVotes.delete(userId);
     }
     return;
   }
 
-  // Admin moderatsiya tugmalari (qat'iy admin tekshiruvi bilan)
-  if (data.indexOf('mod_approve:') === 0 || data.indexOf('mod_reject:') === 0) {
+  // Moderatsiya
+  if (data.startsWith('mod_approve:') || data.startsWith('mod_reject:')) {
     if (!isAdmin(userId)) {
-      await tgApi('answerCallbackQuery', {
-        callback_query_id: query.id,
-        text: '⛔ Ruxsat yo\'q!',
-        show_alert: true
-      });
+      await tgApi('answerCallbackQuery', { callback_query_id: query.id, text: '⛔ Ruxsat yo\'q!', show_alert: true });
       return;
     }
 
-    const isApprove = data.indexOf('mod_approve:') === 0;
-    const targetId = data.split(':')[1] || '';
+    const isApprove = data.startsWith('mod_approve:');
+    const targetStr = data.split(':')[1] ?? '';
+    if (!/^\d{1,20}$/.test(targetStr)) return;
+    const targetId = Number.parseInt(targetStr, 10);
 
-    if (!isValidNumericId(targetId) || !hasOwn(db.pending, targetId)) {
-      await tgApi('answerCallbackQuery', {
-        callback_query_id: query.id,
-        text: '⚠️ Bu ariza allaqachon ko\'rib chiqilgan.',
-        show_alert: true
-      });
+    const entry = await collections.pending.findOneAndDelete({ userId: targetId });
+    if (!entry) {
+      await tgApi('answerCallbackQuery', { callback_query_id: query.id, text: '⚠️ Bu ariza allaqachon ko\'rib chiqilgan.', show_alert: true });
       return;
     }
-
-    const entry = db.pending[targetId];
-    delete db.pending[targetId];
-    saveDb(db);
 
     if (isApprove) {
       try {
         const assignedNum = await publishVideoToGroup(entry);
-        await tgApi('answerCallbackQuery', { callback_query_id: query.id, text: '✅ Tasdiqlandi (№' + assignedNum + ')' });
+        await tgApi('answerCallbackQuery', { callback_query_id: query.id, text: `✅ Tasdiqlandi (№${assignedNum})` });
         if (query.message) {
           await tgApi('editMessageCaption', {
             chat_id: query.message.chat.id,
             message_id: query.message.message_id,
-            caption: '✅ <b>Tasdiqlandi — №' + assignedNum + '</b>\n👤 ' + escapeHtml(entry.name),
+            caption: `✅ <b>Tasdiqlandi — №${assignedNum}</b>\n👤 ${escapeHtml(entry.name)}`,
             parse_mode: 'HTML'
-          }).catch(function () {});
+          }).catch(() => {});
         }
         await tgApi('sendMessage', {
           chat_id: entry.userId,
-          text: '🎉 Videongiz admin tomonidan tasdiqlandi va guruhga <b>№' + assignedNum + '</b> raqami bilan joylandi!',
+          text: `🎉 Videongiz tasdiqlandi va guruhga <b>№${assignedNum}</b> raqami bilan joylandi!`,
           parse_mode: 'HTML'
-        }).catch(function () {});
+        }).catch(() => {});
       } catch (err) {
-        db.pending[targetId] = entry;
-        saveDb(db);
+        await collections.pending.insertOne(entry).catch(() => {});
         await tgApi('answerCallbackQuery', { callback_query_id: query.id, text: '❌ Guruhga yuborishda xatolik!', show_alert: true });
       }
     } else {
@@ -872,26 +957,322 @@ async function handleCallbackQuery(query) {
         await tgApi('editMessageCaption', {
           chat_id: query.message.chat.id,
           message_id: query.message.message_id,
-          caption: '❌ <b>Rad etildi</b>\n👤 ' + escapeHtml(entry.name),
+          caption: `❌ <b>Rad etildi</b>\n👤 ${escapeHtml(entry.name)}`,
           parse_mode: 'HTML'
-        }).catch(function () {});
+        }).catch(() => {});
       }
       await tgApi('sendMessage', {
         chat_id: entry.userId,
-        text: '❌ Kechirasiz, yuborgan videongiz admin tomonidan rad etildi. Qoidalarga mos boshqa video yuborishingiz mumkin.'
-      }).catch(function () {});
+        text: '❌ Kechirasiz, videongiz admin tomonidan rad etildi. Qoidalarga mos boshqa video yuborishingiz mumkin.'
+      }).catch(() => {});
     }
   }
 }
+
+// -------------------- VEB ADMIN PANEL (XAVFSIZ SESSIYA) --------------------
+function signToken(payload) {
+  const data = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(data).digest('base64url');
+  return `${data}.${sig}`;
+}
+
+function verifyToken(token) {
+  if (!token || typeof token !== 'string' || !token.includes('.')) return null;
+  const [data, sig] = token.split('.');
+  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(data).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
+    if (!parsed.exp || Date.now() > parsed.exp) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function parseCookies(req) {
+  const out = {};
+  const raw = req.headers.cookie || '';
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0) {
+      out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return out;
+}
+
+function readFormBody(req, maxBytes = 16384) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > maxBytes) {
+        req.destroy();
+        reject(new Error('Body too large'));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      resolve(new URLSearchParams(Buffer.concat(chunks).toString('utf8')));
+    });
+    req.on('error', reject);
+  });
+}
+
+function renderLoginPage(errorMsg = '') {
+  return `<!doctype html>
+<html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Admin Panel — Kirish</title>
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
+.card{background:#1e293b;padding:28px;border-radius:14px;width:100%;max-width:360px;box-shadow:0 10px 30px rgba(0,0,0,.35)}
+h1{font-size:20px;margin:0 0 16px}
+input{width:100%;box-sizing:border-box;padding:11px 12px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;margin-bottom:12px;font-size:15px}
+button{width:100%;padding:11px;border:0;border-radius:8px;background:#3b82f6;color:#fff;font-weight:600;font-size:15px;cursor:pointer}
+.err{background:#7f1d1d;color:#fecaca;padding:8px 10px;border-radius:8px;font-size:13px;margin-bottom:12px}
+</style></head><body>
+<form class="card" method="POST" action="/admin/login">
+<h1>⚙️ Video Bot Admin</h1>
+${errorMsg ? `<div class="err">${escapeHtml(errorMsg)}</div>` : ''}
+<input type="password" name="password" placeholder="Admin parol" required autofocus>
+<button type="submit">Kirish</button>
+</form></body></html>`;
+}
+
+async function renderAdminDashboard() {
+  const settings = await getSettings();
+  const list = await getTopParticipants(200);
+  const totalVotes = await collections.votes.countDocuments();
+  const pendingCount = await collections.pending.countDocuments();
+
+  const rowsHtml = list.map((p) => `
+    <tr>
+      <td><b>№${p.number}</b></td>
+      <td>${escapeHtml(p.name)}</td>
+      <td>${p.username ? '@' + escapeHtml(p.username) : '—'}</td>
+      <td><code>${p.userId}</code></td>
+      <td>❤️ ${p.votes}</td>
+      <td>
+        <form method="POST" action="/admin/reset" style="margin:0">
+          <input type="hidden" name="userId" value="${p.userId}">
+          <button type="submit" class="btn-sm">Tozalash</button>
+        </form>
+      </td>
+    </tr>`).join('');
+
+  return `<!doctype html>
+<html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Admin Panel — Video Limit Bot</title>
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:24px}
+.wrap{max-width:980px;margin:0 auto}
+.top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:20px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:20px}
+.stat{background:#1e293b;padding:16px;border-radius:12px}
+.stat b{font-size:24px;display:block;margin-top:4px;color:#fff}
+.panel{background:#1e293b;padding:18px;border-radius:12px;margin-bottom:20px}
+.row{display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end}
+label{font-size:13px;color:#94a3b8;display:block;margin-bottom:4px}
+input[type=number]{padding:9px 10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;width:130px}
+button,.btn{padding:9px 14px;border:0;border-radius:8px;background:#3b82f6;color:#fff;font-weight:600;cursor:pointer;text-decoration:none;font-size:14px}
+.btn-danger{background:#dc2626}.btn-ok{background:#16a34a}.btn-sm{padding:5px 10px;font-size:12px;background:#475569}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:10px;border-bottom:1px solid #334155;text-align:left}
+th{color:#94a3b8;font-weight:600}
+</style></head><body>
+<div class="wrap">
+  <div class="top">
+    <h1 style="margin:0;font-size:22px">⚙️ Video Limit Bot (${botUsername ? '@' + escapeHtml(botUsername) : 'Bot'})</h1>
+    <div style="display:flex;gap:8px">
+      <a class="btn" href="/admin/export.csv">📥 CSV yuklash</a>
+      <form method="POST" action="/admin/logout" style="margin:0"><button class="btn-sm" type="submit">Chiqish</button></form>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="stat">Qabul holati<b>${settings.isOpen ? '🟢 Ochiq' : '🔴 Yopiq'}</b></div>
+    <div class="stat">Qatnashchilar<b>${list.length} ta</b></div>
+    <div class="stat">Jami ovozlar<b>${totalVotes} ta</b></div>
+    <div class="stat">Kutayotganlar<b>${pendingCount} ta</b></div>
+  </div>
+
+  <div class="panel">
+    <h2 style="margin:0 0 12px;font-size:16px">📏 Video cheklovlari va holat</h2>
+    <div class="row">
+      <form method="POST" action="/admin/settings" class="row">
+        <div>
+          <label>Maksimal hajm (MB)</label>
+          <input type="number" name="maxSizeMb" min="1" max="2000" value="${settings.maxSizeMb}" required>
+        </div>
+        <div>
+          <label>Maksimal davomiylik (soniya)</label>
+          <input type="number" name="maxDurationSec" min="5" max="3600" value="${settings.maxDurationSec}" required>
+        </div>
+        <button type="submit">💾 Saqlash</button>
+      </form>
+      <form method="POST" action="/admin/toggle" style="margin:0">
+        <button type="submit" class="${settings.isOpen ? 'btn-danger' : 'btn-ok'}">
+          ${settings.isOpen ? '🔴 Qabulni yopish' : '🟢 Qabulni ochish'}
+        </button>
+      </form>
+    </div>
+  </div>
+
+  <div class="panel" style="overflow-x:auto">
+    <h2 style="margin:0 0 12px;font-size:16px">👥 Qatnashchilar ro'yxati</h2>
+    <table>
+      <thead><tr><th>№</th><th>Ism</th><th>Username</th><th>User ID</th><th>Ovoz</th><th>Amal</th></tr></thead>
+      <tbody>${rowsHtml || '<tr><td colspan="6">Hali qatnashchilar yo\'q</td></tr>'}</tbody>
+    </table>
+  </div>
+</div></body></html>`;
+}
+
+// -------------------- HTTP SERVER (RENDER.COM + WEB ADMIN) --------------------
+const startedAt = Date.now();
+let httpServer = null;
+
+function startHttpServer() {
+  httpServer = http.createServer(async (req, res) => {
+    try {
+      const urlPath = (req.url || '/').split('?')[0];
+
+      // Health check (Render.com)
+      if (req.method === 'GET' && (urlPath === '/' || urlPath === '/health')) {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({
+          ok: true,
+          status: 'running',
+          bot: botUsername ? `@${botUsername}` : 'starting',
+          uptimeSec: Math.floor((Date.now() - startedAt) / 1000)
+        }));
+        return;
+      }
+
+      // Admin login
+      if (req.method === 'POST' && urlPath === '/admin/login') {
+        const form = await readFormBody(req);
+        const pass = form.get('password') || '';
+        const a = Buffer.from(pass);
+        const b = Buffer.from(CONFIG.ADMIN_PASSWORD);
+        if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+          const token = signToken({ admin: true, exp: Date.now() + 24 * 3600 * 1000 });
+          res.writeHead(302, {
+            Location: '/admin',
+            'Set-Cookie': `adm_sess=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400`
+          });
+          res.end();
+          return;
+        }
+        res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(renderLoginPage('Parol noto\'g\'ri!'));
+        return;
+      }
+
+      if (req.method === 'POST' && urlPath === '/admin/logout') {
+        res.writeHead(302, {
+          Location: '/admin',
+          'Set-Cookie': 'adm_sess=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0'
+        });
+        res.end();
+        return;
+      }
+
+      // Admin auth check
+      if (urlPath.startsWith('/admin')) {
+        const cookies = parseCookies(req);
+        const sess = verifyToken(cookies.adm_sess);
+        if (!sess) {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(renderLoginPage());
+          return;
+        }
+
+        if (req.method === 'GET' && urlPath === '/admin') {
+          const html = await renderAdminDashboard();
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(html);
+          return;
+        }
+
+        if (req.method === 'GET' && urlPath === '/admin/export.csv') {
+          const list = await getTopParticipants(5000);
+          let csv = 'Raqam,Ism,Username,UserID,Ovozlar\n';
+          for (const p of list) {
+            const safeName = `"${String(p.name).replaceAll('"', '""')}"`;
+            csv += `${p.number},${safeName},${p.username || ''},${p.userId},${p.votes}\n`;
+          }
+          res.writeHead(200, {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="participants.csv"'
+          });
+          res.end(csv);
+          return;
+        }
+
+        if (req.method === 'POST' && urlPath === '/admin/settings') {
+          const form = await readFormBody(req);
+          const mb = Number.parseInt(form.get('maxSizeMb') || '', 10);
+          const sec = Number.parseInt(form.get('maxDurationSec') || '', 10);
+          if (Number.isInteger(mb) && mb >= 1 && mb <= 2000 && Number.isInteger(sec) && sec >= 5 && sec <= 3600) {
+            await collections.settings.updateOne({ _id: 'global' }, { $set: { maxSizeMb: mb, maxDurationSec: sec } });
+          }
+          res.writeHead(302, { Location: '/admin' });
+          res.end();
+          return;
+        }
+
+        if (req.method === 'POST' && urlPath === '/admin/toggle') {
+          const settings = await getSettings();
+          await collections.settings.updateOne({ _id: 'global' }, { $set: { isOpen: !settings.isOpen } });
+          res.writeHead(302, { Location: '/admin' });
+          res.end();
+          return;
+        }
+
+        if (req.method === 'POST' && urlPath === '/admin/reset') {
+          const form = await readFormBody(req);
+          const uidStr = form.get('userId') || '';
+          if (/^\d{1,20}$/.test(uidStr)) {
+            const uid = Number.parseInt(uidStr, 10);
+            await collections.participants.deleteOne({ userId: uid });
+            await collections.pending.deleteOne({ userId: uid });
+          }
+          res.writeHead(302, { Location: '/admin' });
+          res.end();
+          return;
+        }
+      }
+
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not Found');
+    } catch (err) {
+      console.error('HTTP xatolik:', err.message);
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Internal Server Error');
+    }
+  });
+
+  httpServer.listen(CONFIG.PORT, '0.0.0.0', () => {
+    console.log(`🌐 HTTP server va Veb Admin Panel port ${CONFIG.PORT} da ishga tushdi`);
+  });
+}
+
+// -------------------- LONG POLLING --------------------
+let offset = 0;
+let isRunning = true;
 
 async function processUpdate(update) {
   try {
     if (update.callback_query) {
       await handleCallbackQuery(update.callback_query);
-      return;
-    }
-    if (update.message) {
-      const type = update.message.chat && update.message.chat.type;
+    } else if (update.message) {
+      const type = update.message.chat?.type;
       if (type === 'private') {
         await handlePrivateMessage(update.message);
       } else if (type === 'group' || type === 'supergroup') {
@@ -903,88 +1284,49 @@ async function processUpdate(update) {
   }
 }
 
-// -------------------- HTTP SERVER (RENDER.COM UCHUN) --------------------
-const startedAt = Date.now();
-let httpServer = null;
-
-function startHttpServer() {
-  httpServer = http.createServer(function (req, res) {
-    if (req.method === 'GET' && (req.url === '/' || req.url === '/health')) {
-      const payload = JSON.stringify({
-        ok: true,
-        status: 'running',
-        bot: botUsername ? '@' + botUsername : 'starting',
-        uptimeSec: Math.floor((Date.now() - startedAt) / 1000)
-      });
-      res.writeHead(200, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store'
-      });
-      res.end(payload);
-      return;
-    }
-
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Not Found');
-  });
-
-  httpServer.listen(CONFIG.PORT, '0.0.0.0', function () {
-    console.log('🌐 HTTP server port ' + CONFIG.PORT + ' da ishga tushdi');
-  });
-}
-
-// -------------------- LONG POLLING --------------------
-let offset = 0;
-let isRunning = true;
-
-async function startPolling() {
-  if (!CONFIG.BOT_TOKEN || CONFIG.BOT_TOKEN === 'BU_YERGA_BOT_TOKEN_YOZING') {
-    console.error('❌ XATOLIK: BOT_TOKEN kiritilmagan! .env faylini to\'ldiring.');
+async function main() {
+  if (!CONFIG.BOT_TOKEN) {
+    console.error('❌ BOT_TOKEN kiritilmagan!');
     process.exit(1);
   }
 
-  try {
-    const me = await tgApi('getMe', {});
-    botUsername = me.username || '';
-    console.log('✅ Bot ishga tushdi: @' + botUsername + ' (Node.js ' + process.version + ')');
-    console.log('📊 Jami qatnashchilar: ' + Object.keys(db.participants).length + ' ta');
-  } catch (err) {
-    console.error('❌ Bot tokenini tekshirishda xatolik:', err.message);
-    process.exit(1);
-  }
+  await initMongo();
+  startHttpServer();
+
+  const me = await tgApi('getMe', {});
+  botUsername = me.username || '';
+  console.log(`✅ Bot ishga tushdi: @${botUsername} (Node.js ${process.version})`);
 
   while (isRunning) {
     try {
       const updates = await tgApi('getUpdates', {
-        offset: offset,
+        offset,
         timeout: 25,
         allowed_updates: ['message', 'callback_query']
       }, 35000);
 
-      for (let i = 0; i < updates.length; i++) {
-        const upd = updates[i];
+      for (const upd of updates) {
         offset = upd.update_id + 1;
         await processUpdate(upd);
       }
     } catch (err) {
       console.error('Polling xatoligi:', err.message);
-      await new Promise(function (r) { setTimeout(r, 3000); });
+      await new Promise((r) => setTimeout(r, 3000));
     }
   }
 }
 
-process.on('SIGINT', function () {
-  isRunning = false;
-  console.log('\nBot to\'xtatilmoqda...');
-  if (httpServer) httpServer.close();
-  process.exit(0);
-});
-
-process.on('SIGTERM', function () {
+async function shutdown() {
   isRunning = false;
   if (httpServer) httpServer.close();
+  if (mongoClient) await mongoClient.close().catch(() => {});
   process.exit(0);
-});
+}
 
-startHttpServer();
-startPolling();
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
+main().catch((err) => {
+  console.error('❌ Ishga tushishda xatolik:', err.message);
+  process.exit(1);
+});
