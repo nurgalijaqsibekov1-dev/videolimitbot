@@ -116,20 +116,7 @@ async function initMongo() {
     evaluations: db.collection('evaluations')
   };
 
-  // Eski dublikat ovozlarni tozalash (birinchi berilgan ovozni qoldiradi)
-  const dupVotes = await collections.votes.aggregate([
-    { $group: { _id: '$voterId', ids: { $push: '$_id' }, count: { $sum: 1 } } },
-    { $match: { count: { $gt: 1 } } }
-  ]).toArray();
-  for (const doc of dupVotes) {
-    const [, ...toRemove] = doc.ids;
-    if (toRemove.length > 0) {
-      await collections.votes.deleteMany({ _id: { $in: toRemove } });
-    }
-  }
-  if (dupVotes.length > 0) {
-    console.log(`🧹 ${dupVotes.length} ta foydalanuvchining dublikat ovozlari tozalandi`);
-  }
+  // Hech qanday ma'lumot avtomatik o'chirilmaydi (xavfsizlik uchun)
 
   const indexTasks = [
     [collections.participants, { userId: 1 }, { unique: true }],
