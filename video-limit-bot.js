@@ -425,7 +425,7 @@ async function replaceParticipantVideoInGroup(existing, entry) {
     }).catch((err) => console.error('Eski videoni o\'chirishda xatolik:', err.message));
   }
 
-  const voteCount = await collections.votes.countDocuments({ participantNumber: existing.number });
+  const voteCount = await getParticipantTotalVotes(existing.number, existing);
   const unamePart = entry.username ? ` (@${escapeHtml(entry.username)})` : '';
   let caption = `🎬 <b>Ishtirokchi №${existing.number}</b> (🔄 yangilangan)\n👤 ${escapeHtml(entry.name)}${unamePart}`;
   if (entry.caption?.trim()) {
@@ -461,6 +461,13 @@ async function replaceParticipantVideoInGroup(existing, entry) {
   return existing.number;
 }
 
+async function getParticipantTotalVotes(participantNumber, participantDoc = null) {
+  const p = participantDoc || await collections.participants.findOne({ number: participantNumber });
+  const base = Number(p?.restoredVotes || 0);
+  const live = await collections.votes.countDocuments({ participantNumber });
+  return base + live;
+}
+
 async function getTopParticipants(limit = 16) {
   const participants = await collections.participants.find({}).toArray();
   if (participants.length === 0) return [];
@@ -489,7 +496,8 @@ async function getTopParticipants(limit = 16) {
       caption: p.caption || '',
       reuploadCount: p.reuploadCount ?? 0,
       submittedAt: p.submittedAt,
-      votes: voteMap.get(p.number) ?? 0,
+      restoredVotes: Number(p.restoredVotes || 0),
+      votes: Number(p.restoredVotes || 0) + (voteMap.get(p.number) ?? 0),
       evaluations: evalMap.get(p.number) || []
     }))
     .sort((a, b) => b.votes - a.votes || a.number - b.number)
@@ -525,7 +533,7 @@ async function sendParticipantVideoToAdmin(chatId, participantNumber) {
   }
 
   const [voteCount, evals] = await Promise.all([
-    collections.votes.countDocuments({ participantNumber: p.number }),
+    getParticipantTotalVotes(p.number, p),
     collections.evaluations.find({ participantNumber: p.number }).sort({ evaluatedAt: -1 }).toArray()
   ]);
 
@@ -778,6 +786,42 @@ async function handlePrivateMessage(msg) {
     return;
   }
 
+  if (text.startsWith('/set_votes ') && isAdmin(userId)) {
+    const parts = text.slice(11).trim().split(/\s+/);
+    const num = Number.parseInt(parts[0], 10);
+    const val = Number.parseInt(parts[1], 10);
+    if (!Number.isInteger(num) || num < 1 || !Number.isInteger(val) || val < 0) {
+      await tgApi('sendMessage', {
+        chat_id: chatId,
+        text: '⚠️ Format: <code>/set_votes &lt;raqam&gt; &lt;ovoz_soni&gt;</code>\nMasalan: <code>/set_votes 14 52</code>',
+        parse_mode: 'HTML'
+      });
+      return;
+    }
+    const p = await collections.participants.findOne({ number: num });
+    if (!p) {
+      await tgApi('sendMessage', { chat_id: chatId, text: `⚠️ №${num} ishtirokchi topilmadi.` });
+      return;
+    }
+    const live = await collections.votes.countDocuments({ participantNumber: num });
+    const restoredVotes = Math.max(0, val - live);
+    await collections.participants.updateOne({ number: num }, { $set: { restoredVotes } });
+    const finalTotal = restoredVotes + live;
+    if (p.groupMessageId && CONFIG.GROUP_ID && CONFIG.ENABLE_VOTING) {
+      await tgApi('editMessageReplyMarkup', {
+        chat_id: CONFIG.GROUP_ID,
+        message_id: p.groupMessageId,
+        reply_markup: getVoteKeyboard(num, finalTotal)
+      }).catch(() => {});
+    }
+    await tgApi('sendMessage', {
+      chat_id: chatId,
+      text: `✅ <b>№${num}</b> (${escapeHtml(p.name)}) ovozlari <b>${finalTotal} ta</b> qilib tiklandi.`,
+      parse_mode: 'HTML'
+    });
+    return;
+  }
+
   if (text.startsWith('/set_mb ') && isAdmin(userId)) {
     const val = Number.parseInt(text.slice(8).trim(), 10);
     if (!Number.isInteger(val) || val < 1 || val > 2000) {
@@ -837,7 +881,7 @@ async function handlePrivateMessage(msg) {
       return;
     }
     const [voteCount, evals] = await Promise.all([
-      collections.votes.countDocuments({ participantNumber: p.number }),
+      getParticipantTotalVotes(p.number, p),
       collections.evaluations.find({ participantNumber: p.number }).sort({ evaluatedAt: -1 }).toArray()
     ]);
 
@@ -1514,7 +1558,7 @@ async function handleCallbackQuery(query) {
         votedAt: new Date()
       });
 
-      const newCount = await collections.votes.countDocuments({ participantNumber: targetNum });
+      const newCount = await getParticipantTotalVotes(targetNum);
       await tgApi('answerCallbackQuery', {
         callback_query_id: query.id,
         text: `❤️ №${targetNum} ga ovozingiz qabul qilindi!`
@@ -1680,7 +1724,7 @@ async function renderVideoDetailPage(num) {
     return `<!doctype html><html lang="uz"><head><meta charset="utf-8"><title>Topilmadi</title></head><body style="background:#0f172a;color:#fff;font-family:sans-serif;padding:40px"><p>Ishtirokchi topilmadi.</p><a href="/admin" style="color:#60a5fa">⬅️ Orqaga</a></body></html>`;
   }
   const [voteCount, evals] = await Promise.all([
-    collections.votes.countDocuments({ participantNumber: p.number }),
+    getParticipantTotalVotes(p.number, p),
     collections.evaluations.find({ participantNumber: p.number }).sort({ evaluatedAt: -1 }).toArray()
   ]);
 
@@ -1736,7 +1780,13 @@ async function renderAdminDashboard(topFilter = 0) {
   const limit = [32, 16, 8, 4, 2, 1].includes(topFilter) ? topFilter : 500;
   const list = await getTopParticipants(limit);
   const totalCount = await collections.participants.countDocuments();
-  const totalVotes = await collections.votes.countDocuments();
+  const [liveVotesCount, restoredAgg] = await Promise.all([
+    collections.votes.countDocuments(),
+    collections.participants.aggregate([
+      { $group: { _id: null, total: { $sum: { $ifNull: ['$restoredVotes', 0] } } } }
+    ]).toArray()
+  ]);
+  const totalVotes = liveVotesCount + (restoredAgg[0]?.total || 0);
   const pendingCount = await collections.pending.countDocuments();
   const evalCount = await collections.evaluations.countDocuments();
 
@@ -1814,6 +1864,7 @@ th{color:#94a3b8;font-weight:600}
   <div class="top">
     <h1 style="margin:0;font-size:22px">⚙️ Video Limit Bot (${botUsername ? '@' + escapeHtml(botUsername) : 'Bot'})</h1>
     <div style="display:flex;gap:8px">
+      <a class="btn" style="background:#16a34a" href="/admin/restore-votes">🔄 Ovozlarni tiklash</a>
       <a class="btn" href="/admin/export.csv">📥 CSV yuklash</a>
       <form method="POST" action="/admin/logout" style="margin:0"><button class="btn-sm" type="submit">Chiqish</button></form>
     </div>
@@ -1881,6 +1932,70 @@ th{color:#94a3b8;font-weight:600}
       <thead><tr><th>№</th><th>Ism</th><th>Username</th><th>Ovoz</th><th>Qayta yuklash</th><th>Baholar</th><th>Amal</th></tr></thead>
       <tbody>${rowsHtml || '<tr><td colspan="7">Hali qatnashchilar yo\'q</td></tr>'}</tbody>
     </table>
+  </div>
+</div></body></html>`;
+}
+
+async function renderRestoreVotesPage(savedMsg = '') {
+  const participants = await collections.participants.find({}).sort({ number: 1 }).toArray();
+  const voteAgg = await collections.votes.aggregate([
+    { $group: { _id: '$participantNumber', count: { $sum: 1 } } }
+  ]).toArray();
+  const voteMap = new Map(voteAgg.map((v) => [v._id, v.count]));
+
+  const rowsHtml = participants.map((p) => {
+    const live = voteMap.get(p.number) ?? 0;
+    const total = Number(p.restoredVotes || 0) + live;
+    return `
+    <tr>
+      <td><b>№${p.number}</b></td>
+      <td>${escapeHtml(p.name)} ${p.username ? '(@' + escapeHtml(p.username) + ')' : ''}</td>
+      <td>${live}</td>
+      <td><input type="number" min="0" name="v_${p.number}" value="${total}" style="width:90px;padding:6px 8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#fff"></td>
+    </tr>`;
+  }).join('');
+
+  return `<!doctype html>
+<html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ovozlarni tiklash — Admin Panel</title>
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:24px}
+.wrap{max-width:860px;margin:0 auto}
+.panel{background:#1e293b;padding:20px;border-radius:12px;margin-bottom:18px}
+textarea{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;font-family:monospace}
+button{padding:10px 18px;border:0;border-radius:8px;background:#16a34a;color:#fff;font-weight:600;cursor:pointer;font-size:14px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:8px 10px;border-bottom:1px solid #334155;text-align:left}
+th{color:#94a3b8}
+.ok{background:#14532d;color:#bbf7d0;padding:10px 14px;border-radius:8px;margin-bottom:14px}
+</style></head><body>
+<div class="wrap">
+  <p><a href="/admin" style="color:#60a5fa;text-decoration:none">⬅️ Admin panelga qaytish</a></p>
+  <h1 style="margin:0 0 12px;font-size:22px">🔄 Ovozlarni tiklash (${participants.length} ta ishtirokchi)</h1>
+  ${savedMsg ? `<div class="ok">${escapeHtml(savedMsg)}</div>` : ''}
+
+  <div class="panel">
+    <h2 style="margin:0 0 8px;font-size:16px">⚡ Tezkor matn orqali kiritish</h2>
+    <p style="color:#94a3b8;font-size:13px;margin:0 0 10px">Har bir qatorga <code>raqam ovoz_soni</code> ko'rinishida yozing (masalan: <code>1 45</code> yoki <code>14: 32</code>).</p>
+    <form method="POST" action="/admin/restore-votes">
+      <textarea name="bulk" rows="6" placeholder="1 45&#10;2 19&#10;3 64"></textarea>
+      <div style="margin-top:10px">
+        <button type="submit">💾 Matndan tiklash</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="panel" style="overflow-x:auto">
+    <h2 style="margin:0 0 10px;font-size:16px">📋 Jadval orqali barchasini tahrirlash</h2>
+    <form method="POST" action="/admin/restore-votes">
+      <table>
+        <thead><tr><th>№</th><th>Ishtirokchi</th><th>Yangi (live)</th><th>Jami ovoz</th></tr></thead>
+        <tbody>${rowsHtml || '<tr><td colspan="4">Ishtirokchilar topilmadi</td></tr>'}</tbody>
+      </table>
+      <div style="margin-top:14px">
+        <button type="submit">💾 Barcha ovozlarni saqlash</button>
+      </div>
+    </form>
   </div>
 </div></body></html>`;
 }
@@ -2042,6 +2157,66 @@ function startHttpServer() {
             }).catch(() => {});
           }
           res.writeHead(302, { Location: `/admin/video/${num}` });
+          res.end();
+          return;
+        }
+
+        if (req.method === 'GET' && urlPath === '/admin/restore-votes') {
+          const msg = parsedUrl.searchParams.get('saved') ? `✅ ${parsedUrl.searchParams.get('saved')} ta ishtirokchi ovozi saqlandi!` : '';
+          const html = await renderRestoreVotesPage(msg);
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(html);
+          return;
+        }
+
+        if (req.method === 'POST' && urlPath === '/admin/restore-votes') {
+          const form = await readFormBody(req, 131072);
+          const bulk = (form.get('bulk') || '').trim();
+          const voteAgg = await collections.votes.aggregate([
+            { $group: { _id: '$participantNumber', count: { $sum: 1 } } }
+          ]).toArray();
+          const voteMap = new Map(voteAgg.map((v) => [v._id, v.count]));
+          const updates = [];
+
+          if (bulk) {
+            for (const line of bulk.split(/\r?\n/)) {
+              const m = line.trim().match(/^#?№?(\d+)\s*[:\-\s]\s*(\d+)$/);
+              if (!m) continue;
+              const num = Number.parseInt(m[1], 10);
+              const total = Number.parseInt(m[2], 10);
+              if (Number.isInteger(num) && num >= 1 && Number.isInteger(total) && total >= 0) {
+                updates.push([num, total]);
+              }
+            }
+          } else {
+            for (const [k, v] of form.entries()) {
+              if (!k.startsWith('v_')) continue;
+              const num = Number.parseInt(k.slice(2), 10);
+              const total = Number.parseInt(v, 10);
+              if (Number.isInteger(num) && num >= 1 && Number.isInteger(total) && total >= 0) {
+                updates.push([num, total]);
+              }
+            }
+          }
+
+          let savedCount = 0;
+          for (const [num, total] of updates) {
+            const p = await collections.participants.findOne({ number: num });
+            if (!p) continue;
+            const live = voteMap.get(num) ?? 0;
+            const restoredVotes = Math.max(0, total - live);
+            await collections.participants.updateOne({ number: num }, { $set: { restoredVotes } });
+            if (p.groupMessageId && CONFIG.GROUP_ID && CONFIG.ENABLE_VOTING) {
+              await tgApi('editMessageReplyMarkup', {
+                chat_id: CONFIG.GROUP_ID,
+                message_id: p.groupMessageId,
+                reply_markup: getVoteKeyboard(num, restoredVotes + live)
+              }).catch(() => {});
+            }
+            savedCount += 1;
+          }
+
+          res.writeHead(302, { Location: `/admin/restore-votes?saved=${savedCount}` });
           res.end();
           return;
         }
