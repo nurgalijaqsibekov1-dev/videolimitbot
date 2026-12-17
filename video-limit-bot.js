@@ -347,6 +347,7 @@ function buildAdminInlineKeyboard(settings) {
       { text: '📣 Xabar tarqatish', callback_data: 'adm:broadcast' }
     ],
     [
+      { text: '💾 Backup olish', callback_data: 'adm:backup' },
       toggleBtn
     ]
   ];
@@ -428,6 +429,147 @@ async function runBroadcastText(text, adminChatId = null) {
     }).catch(() => {});
   }
   return { ok, fail, total: userIds.length };
+}
+
+async function createDatabaseBackupPayload() {
+  const [settings, participants, pending, votes, evaluations, users] = await Promise.all([
+    collections.settings.find({}).toArray(),
+    collections.participants.find({}).sort({ number: 1 }).toArray(),
+    collections.pending.find({}).toArray(),
+    collections.votes.find({}).toArray(),
+    collections.evaluations.find({}).toArray(),
+    collections.users.find({}).toArray()
+  ]);
+
+  const restoredTotal = participants.reduce((acc, p) => acc + Number(p.restoredVotes || 0), 0);
+  const totalVotes = votes.length + restoredTotal;
+  const now = new Date();
+  const tashkentTime = new Intl.DateTimeFormat('uz-UZ', {
+    timeZone: 'Asia/Tashkent',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  }).format(now);
+
+  const backupObj = {
+    createdAt: now.toISOString(),
+    tashkentTime,
+    dbName: CONFIG.MONGODB_DB_NAME,
+    counts: {
+      participants: participants.length,
+      votesLive: votes.length,
+      votesRestored: restoredTotal,
+      votesTotal: totalVotes,
+      evaluations: evaluations.length,
+      pending: pending.length,
+      users: users.length
+    },
+    data: { settings, participants, pending, votes, evaluations, users }
+  };
+
+  return { backupObj, tashkentTime, jsonString: JSON.stringify(backupObj, null, 2) };
+}
+
+async function sendBackupToAdmin(chatId, label = 'Avtomatik backup') {
+  const { backupObj, tashkentTime, jsonString } = await createDatabaseBackupPayload();
+  const dateStamp = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Tashkent',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(new Date());
+  const hourStamp = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Tashkent',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  }).format(new Date()).replace(':', '-');
+
+  const fileName = `backup_${dateStamp}_${hourStamp}.json`;
+  const caption =
+    `💾 <b>${escapeHtml(label)}</b>\n` +
+    `🕒 Vaqt (Toshkent): <b>${escapeHtml(tashkentTime)}</b>\n\n` +
+    `👥 Qatnashchilar: <b>${backupObj.counts.participants} ta</b>\n` +
+    `❤️ Jami ovozlar: <b>${backupObj.counts.votesTotal} ta</b> (live: ${backupObj.counts.votesLive}, tiklangan: ${backupObj.counts.votesRestored})\n` +
+    `📝 Baholashlar: <b>${backupObj.counts.evaluations} ta</b>\n` +
+    `⏳ Kutayotganlar: <b>${backupObj.counts.pending} ta</b>\n` +
+    `👤 Foydalanuvchilar: <b>${backupObj.counts.users} ta</b>`;
+
+  const formData = new FormData();
+  formData.append('chat_id', String(chatId));
+  formData.append('caption', caption);
+  formData.append('parse_mode', 'HTML');
+  formData.append('document', new Blob([jsonString], { type: 'application/json' }), fileName);
+
+  const res = await fetch(`https://api.telegram.org/bot${CONFIG.BOT_TOKEN}/sendDocument`, {
+    method: 'POST',
+    body: formData,
+    signal: AbortSignal.timeout(30000)
+  });
+  const json = await res.json();
+  if (!json.ok) {
+    throw new Error(json.description || 'Backup yuborishda xatolik');
+  }
+  return backupObj.counts;
+}
+
+async function sendBackupToAllAdmins(label = 'Avtomatik backup') {
+  for (const admId of CONFIG.ADMIN_IDS) {
+    await sendBackupToAdmin(admId, label).catch((err) => {
+      console.error(`Admin (${admId}) ga backup yuborishda xatolik:`, err.message);
+    });
+  }
+}
+
+let lastMemBackupSlot = '';
+function startBackupScheduler() {
+  setInterval(async () => {
+    try {
+      const now = new Date();
+      const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Asia/Tashkent',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false
+      }).formatToParts(now);
+
+      const getPart = (t) => parts.find((p) => p.type === t)?.value || '';
+      const hour = getPart('hour');
+      const minute = getPart('minute');
+      const dateStr = `${getPart('year')}-${getPart('month')}-${getPart('day')}`;
+
+      if ((hour === '07' || hour === '19') && minute === '00') {
+        const slot = `${dateStr}_${hour}`;
+        if (lastMemBackupSlot === slot) return;
+
+        const settingsDoc = await collections.settings.findOne({ _id: 'global' });
+        if (settingsDoc?.lastBackupSlot === slot) {
+          lastMemBackupSlot = slot;
+          return;
+        }
+
+        lastMemBackupSlot = slot;
+        await collections.settings.updateOne(
+          { _id: 'global' },
+          { $set: { lastBackupSlot: slot } }
+        );
+
+        const label = hour === '07'
+          ? 'Kunlik baza backup (Ertalab 07:00)'
+          : 'Kunlik baza backup (Kechqurun 19:00)';
+        console.log(`💾 ${label} yuborilmoqda...`);
+        await sendBackupToAllAdmins(label);
+      }
+    } catch (err) {
+      console.error('Backup scheduler xatoligi:', err.message);
+    }
+  }, 30000);
 }
 
 async function sendAdminPanel(chatId) {
@@ -864,6 +1006,16 @@ async function handlePrivateMessage(msg) {
       parse_mode: 'HTML',
       reply_markup: { keyboard: [[{ text: '❌ Bekor qilish' }]], resize_keyboard: true, one_time_keyboard: true }
     });
+    return;
+  }
+
+  if (text === '/backup' && isAdmin(userId)) {
+    await tgApi('sendMessage', { chat_id: chatId, text: '💾 Baza backup tayyorlanmoqda...' });
+    try {
+      await sendBackupToAdmin(chatId, 'Qo\'lda olingan backup');
+    } catch (err) {
+      await tgApi('sendMessage', { chat_id: chatId, text: `⚠️ Backup yuborishda xatolik: ${escapeHtml(err.message)}`, parse_mode: 'HTML' });
+    }
     return;
   }
 
@@ -1593,6 +1745,13 @@ async function handleCallbackQuery(query) {
         parse_mode: 'HTML',
         reply_markup: { keyboard: [[{ text: '❌ Bekor qilish' }]], resize_keyboard: true, one_time_keyboard: true }
       });
+    } else if (action === 'backup') {
+      await tgApi('sendMessage', { chat_id: query.message.chat.id, text: '💾 Baza backup tayyorlanmoqda...' });
+      try {
+        await sendBackupToAdmin(query.message.chat.id, 'Qo\'lda olingan backup');
+      } catch (err) {
+        await tgApi('sendMessage', { chat_id: query.message.chat.id, text: `⚠️ Backup xatoligi: ${escapeHtml(err.message)}`, parse_mode: 'HTML' });
+      }
     } else if (action === 'pending') {
       const pendCount = await collections.pending.countDocuments();
       await tgApi('sendMessage', {
@@ -1996,6 +2155,7 @@ th{color:#94a3b8;font-weight:600}
     <h1 style="margin:0;font-size:22px">⚙️ Video Limit Bot (${botUsername ? '@' + escapeHtml(botUsername) : 'Bot'})</h1>
     <div style="display:flex;gap:8px">
       <a class="btn" style="background:#16a34a" href="/admin/restore-votes">🔄 Ovozlarni tiklash</a>
+      <a class="btn" style="background:#0284c7" href="/admin/backup.json">💾 Backup (JSON)</a>
       <a class="btn" href="/admin/export.csv">📥 CSV yuklash</a>
       <form method="POST" action="/admin/logout" style="margin:0"><button class="btn-sm" type="submit">Chiqish</button></form>
     </div>
@@ -2360,6 +2520,17 @@ function startHttpServer() {
           return;
         }
 
+        if (req.method === 'GET' && urlPath === '/admin/backup.json') {
+          const { jsonString } = await createDatabaseBackupPayload();
+          const dateStamp = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Tashkent' }).format(new Date());
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Disposition': `attachment; filename="backup_${dateStamp}.json"`
+          });
+          res.end(jsonString);
+          return;
+        }
+
         if (req.method === 'GET' && urlPath === '/admin/export.csv') {
           const list = await getTopParticipants(5000);
           let csv = 'Raqam,Ism,Username,UserID,Ovozlar,QaytaYuklash,Baholar\n';
@@ -2501,6 +2672,7 @@ async function main() {
 
   await initMongo();
   startHttpServer();
+  startBackupScheduler();
 
   const me = await tgApi('getMe', {});
   botUsername = me.username || '';
