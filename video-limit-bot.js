@@ -115,9 +115,7 @@ async function initMongo() {
   await collections.participants.createIndex({ userId: 1 }, { unique: true });
   await collections.participants.createIndex({ number: 1 }, { unique: true });
   await collections.pending.createIndex({ userId: 1 }, { unique: true });
-  // Eski voterId_1 unique indeksini olib tashlash (har bir videoga 1 marta 1-10 baho berish uchun)
-  await collections.votes.dropIndex('voterId_1').catch(() => {});
-  await collections.votes.createIndex({ voterId: 1, participantNumber: 1 }, { unique: true });
+  await collections.votes.createIndex({ voterId: 1 }, { unique: true });
   await collections.votes.createIndex({ participantNumber: 1 });
 
   const initialChannels = (CONFIG.CHANNELS || []).filter(
@@ -132,40 +130,23 @@ async function initMongo() {
         counter: 0,
         maxDurationSec: CONFIG.DEFAULT_MAX_DURATION_SEC,
         maxSizeMb: CONFIG.DEFAULT_MAX_SIZE_MB,
-        channels: initialChannels,
-        groupId: CONFIG.GROUP_ID || ''
+        channels: initialChannels
       }
     },
     { upsert: true }
   );
-
-  // Counter va qatnashchilar tartib raqamini sinxronlash (E11000 xatosini oldini olish)
-  const topParticipant = await collections.participants
-    .find({}, { projection: { number: 1 } })
-    .sort({ number: -1 })
-    .limit(1)
-    .toArray();
-  const maxNum = topParticipant[0]?.number ?? 0;
-  if (maxNum > 0) {
-    await collections.settings.updateOne(
-      { _id: 'global', counter: { $lt: maxNum } },
-      { $set: { counter: maxNum } }
-    );
-  }
 
   console.log('✅ MongoDB ga muvaffaqiyatli ulandi');
 }
 
 async function getSettings() {
   const doc = await collections.settings.findOne({ _id: 'global' });
-  const dbGroupId = typeof doc?.groupId === 'string' ? doc.groupId.trim() : '';
   return {
     isOpen: doc?.isOpen ?? true,
     counter: doc?.counter ?? 0,
     maxDurationSec: doc?.maxDurationSec ?? CONFIG.DEFAULT_MAX_DURATION_SEC,
     maxSizeMb: doc?.maxSizeMb ?? CONFIG.DEFAULT_MAX_SIZE_MB,
-    channels: Array.isArray(doc?.channels) ? doc.channels : [],
-    groupId: dbGroupId || (CONFIG.GROUP_ID || '').trim()
+    channels: Array.isArray(doc?.channels) ? doc.channels : []
   };
 }
 
@@ -177,17 +158,10 @@ async function tgApi(method, payload, timeoutMs = 15000) {
     body: JSON.stringify(payload ?? {}),
     signal: AbortSignal.timeout(timeoutMs)
   });
-  const rawText = await res.text();
-  let json;
-  try {
-    json = JSON.parse(rawText);
-  } catch {
-    throw new Error(`Telegram API javobi noto'g'ri (HTTP ${res.status})`);
-  }
+  const json = await res.json();
   if (!json.ok) {
     const err = new Error(json.description || 'Telegram API xatoligi');
     err.errorCode = json.error_code;
-    err.parameters = json.parameters;
     throw err;
   }
   return json.result;
@@ -267,74 +241,13 @@ function getSubscribeKeyboard(missingChannels) {
   return { inline_keyboard: rows };
 }
 
-function getVoteKeyboard(participantNumber, stats = { count: 0, totalScore: 0, avgScore: 0 }) {
+function getVoteKeyboard(participantNumber, voteCount) {
   if (!CONFIG.ENABLE_VOTING) return undefined;
-  const count = stats?.count ?? 0;
-  const totalScore = stats?.totalScore ?? 0;
-  const avgText = count > 0 ? Number(stats.avgScore).toFixed(1) : '0.0';
-  const row1 = [1, 2, 3, 4, 5].map((n) => ({
-    text: String(n),
-    callback_data: `rate:${participantNumber}:${n}`
-  }));
-  const row2 = [6, 7, 8, 9, 10].map((n) => ({
-    text: String(n),
-    callback_data: `rate:${participantNumber}:${n}`
-  }));
   return {
     inline_keyboard: [
-      [{ text: `⭐ ${avgText}/10 • ${totalScore} ball (${count} ta baho)`, callback_data: `rate_info:${participantNumber}` }],
-      row1,
-      row2
+      [{ text: `❤️ Ovoz berish (${voteCount})`, callback_data: `vote:${participantNumber}` }]
     ]
   };
-}
-
-async function getParticipantVoteStats(participantNumber) {
-  const agg = await collections.votes.aggregate([
-    { $match: { participantNumber } },
-    {
-      $group: {
-        _id: '$participantNumber',
-        count: { $sum: 1 },
-        totalScore: { $sum: { $ifNull: ['$score', 1] } }
-      }
-    }
-  ]).toArray();
-  const row = agg[0];
-  if (!row || row.count === 0) {
-    return { count: 0, totalScore: 0, avgScore: 0 };
-  }
-  return {
-    count: row.count,
-    totalScore: row.totalScore,
-    avgScore: Number((row.totalScore / row.count).toFixed(2))
-  };
-}
-
-function getResubmitKeyboard() {
-  return {
-    inline_keyboard: [
-      [{ text: '🗑 Videoni o\'chirib qayta yuklash', callback_data: 'resubmit:ask' }]
-    ]
-  };
-}
-
-async function deleteUserSubmission(userId) {
-  const settings = await getSettings();
-  const deletedParticipant = await collections.participants.findOneAndDelete({ userId });
-  const deletedPending = await collections.pending.findOneAndDelete({ userId });
-
-  if (deletedParticipant) {
-    if (settings.groupId && deletedParticipant.groupMessageId) {
-      await tgApi('deleteMessage', {
-        chat_id: settings.groupId,
-        message_id: deletedParticipant.groupMessageId
-      }).catch(() => {});
-    }
-    await collections.votes.deleteMany({ participantNumber: deletedParticipant.number });
-  }
-
-  return { deletedParticipant, deletedPending };
 }
 
 function isSafeChannelUrl(url) {
@@ -373,14 +286,6 @@ function parseChannelInput(raw) {
   return { id, title: title.slice(0, 64), url: url.trim() };
 }
 
-function parseGroupInput(raw) {
-  const val = String(raw ?? '').trim();
-  if (/^(-100\d{5,20}|-\d{5,20}|@[A-Za-z0-9_]{4,})$/.test(val)) {
-    return val;
-  }
-  return null;
-}
-
 function buildAdminInlineKeyboard(settings) {
   const toggleBtn = settings.isOpen
     ? { text: '🔴 Qabulni yopish', callback_data: 'adm:close' }
@@ -397,9 +302,6 @@ function buildAdminInlineKeyboard(settings) {
     ],
     [
       { text: `📢 Kanallar (${(settings.channels || []).length} ta)`, callback_data: 'adm:channels' },
-      { text: '💬 Guruhni sozlash', callback_data: 'adm:set_group' }
-    ],
-    [
       { text: '⏳ Kutayotganlar', callback_data: 'adm:pending' }
     ],
     [
@@ -426,8 +328,7 @@ async function sendAdminPanel(chatId) {
     `⏳ Tasdiq kutayotganlar: <b>${pendingCount} ta</b>\n` +
     `📏 Maksimal hajm: <b>${settings.maxSizeMb} MB</b>\n` +
     `⏱ Maksimal davomiylik: <b>${settings.maxDurationSec} soniya</b>\n` +
-    `📢 Majburiy kanallar: <b>${(settings.channels || []).length} ta</b>\n` +
-    `💬 Video guruhi: <code>${escapeHtml(settings.groupId || 'Kiritilmagan!')}</code>`;
+    `📢 Majburiy kanallar: <b>${(settings.channels || []).length} ta</b>`;
 
   await tgApi('sendMessage', {
     chat_id: chatId,
@@ -438,18 +339,12 @@ async function sendAdminPanel(chatId) {
 }
 
 async function publishVideoToGroup(entry) {
-  const settings = await getSettings();
-  let groupId = settings.groupId;
-  if (!groupId || groupId === '-1001234567890') {
-    throw new Error('Guruh ID (GROUP_ID) sozlanmagan! Admin paneldan guruhni kiriting.');
-  }
-
   const updated = await collections.settings.findOneAndUpdate(
     { _id: 'global' },
     { $inc: { counter: 1 } },
     { returnDocument: 'after' }
   );
-  const nextNumber = updated?.counter ?? 1;
+  const nextNumber = updated.counter;
 
   const unamePart = entry.username ? ` (@${escapeHtml(entry.username)})` : '';
   let caption = `🎬 <b>Ishtirokchi №${nextNumber}</b>\n👤 ${escapeHtml(entry.name)}${unamePart}`;
@@ -457,43 +352,16 @@ async function publishVideoToGroup(entry) {
     caption += `\n\n💬 ${escapeHtml(entry.caption.trim().slice(0, 500))}`;
   }
 
-  const method = entry.isDocument ? 'sendDocument' : 'sendVideo';
   const payload = {
-    chat_id: groupId,
-    [entry.isDocument ? 'document' : 'video']: entry.fileId,
+    chat_id: CONFIG.GROUP_ID,
+    video: entry.fileId,
     caption,
     parse_mode: 'HTML'
   };
-  const kb = getVoteKeyboard(nextNumber, { count: 0, totalScore: 0, avgScore: 0 });
+  const kb = getVoteKeyboard(nextNumber, 0);
   if (kb) payload.reply_markup = kb;
 
-  let sentMsg;
-  try {
-    sentMsg = await tgApi(method, payload);
-  } catch (err) {
-    // Guruh superguruhga ko'chirilgan bo'lsa avtomatik yangilash va qayta urinish
-    const migratedId = err.parameters?.migrate_to_chat_id;
-    if (migratedId) {
-      groupId = String(migratedId);
-      payload.chat_id = groupId;
-      await collections.settings.updateOne({ _id: 'global' }, { $set: { groupId } });
-      try {
-        sentMsg = await tgApi(method, payload);
-      } catch (retryErr) {
-        await collections.settings.updateOne(
-          { _id: 'global', counter: nextNumber },
-          { $inc: { counter: -1 } }
-        ).catch(() => {});
-        throw retryErr;
-      }
-    } else {
-      await collections.settings.updateOne(
-        { _id: 'global', counter: nextNumber },
-        { $inc: { counter: -1 } }
-      ).catch(() => {});
-      throw err;
-    }
-  }
+  const sentMsg = await tgApi('sendVideo', payload);
 
   await collections.participants.insertOne({
     number: nextNumber,
@@ -501,7 +369,6 @@ async function publishVideoToGroup(entry) {
     name: entry.name,
     username: entry.username || null,
     fileId: entry.fileId,
-    isDocument: Boolean(entry.isDocument),
     groupMessageId: sentMsg.message_id,
     submittedAt: new Date()
   });
@@ -514,33 +381,19 @@ async function getTopParticipants(limit = 5) {
   if (participants.length === 0) return [];
 
   const voteAgg = await collections.votes.aggregate([
-    {
-      $group: {
-        _id: '$participantNumber',
-        count: { $sum: 1 },
-        totalScore: { $sum: { $ifNull: ['$score', 1] } }
-      }
-    }
+    { $group: { _id: '$participantNumber', count: { $sum: 1 } } }
   ]).toArray();
-  const voteMap = new Map(voteAgg.map((v) => [v._id, v]));
+  const voteMap = new Map(voteAgg.map((v) => [v._id, v.count]));
 
   return participants
-    .map((p) => {
-      const stat = voteMap.get(p.number);
-      const votes = stat?.count ?? 0;
-      const totalScore = stat?.totalScore ?? 0;
-      const avgScore = votes > 0 ? Number((totalScore / votes).toFixed(2)) : 0;
-      return {
-        number: p.number,
-        name: p.name,
-        username: p.username,
-        userId: p.userId,
-        votes,
-        totalScore,
-        avgScore
-      };
-    })
-    .sort((a, b) => b.totalScore - a.totalScore || b.avgScore - a.avgScore || b.votes - a.votes || a.number - b.number)
+    .map((p) => ({
+      number: p.number,
+      name: p.name,
+      username: p.username,
+      userId: p.userId,
+      votes: voteMap.get(p.number) ?? 0
+    }))
+    .sort((a, b) => b.votes - a.votes || a.number - b.number)
     .slice(0, limit);
 }
 
@@ -553,17 +406,9 @@ async function handlePrivateMessage(msg) {
   const chatId = msg.chat.id;
   const text = (msg.text ?? '').trim();
 
-  const videoMedia = msg.video || (msg.document?.mime_type?.startsWith('video/') ? msg.document : null);
-  const isVideoDoc = !msg.video && Boolean(videoMedia);
+  if (!isAdmin(userId) && isRateLimited(userId)) return;
 
-  if (!isAdmin(userId) && !videoMedia && isRateLimited(userId)) return;
-
-  const mainButtons = new Set(['🎬 Video yuborish', '📊 Mening natijam', '🏆 Reyting (Top-5)', 'ℹ️ Qoidalar', '⚙️ Admin panel']);
-  if (isAdmin(userId) && adminInputState.has(userId) && (text.startsWith('/') || mainButtons.has(text))) {
-    adminInputState.delete(userId);
-  }
-
-  // Admin kiritish holati (MB, soniya, kanal yoki guruh kutilayotganda)
+  // Admin kiritish holati (MB yoki soniya kutilayotganda)
   if (isAdmin(userId) && adminInputState.has(userId) && text && !text.startsWith('/')) {
     const mode = adminInputState.get(userId);
     if (text === '❌ Bekor qilish') {
@@ -632,37 +477,6 @@ async function handlePrivateMessage(msg) {
       });
       return;
     }
-
-    if (mode === 'await_group') {
-      const parsedGroup = parseGroupInput(text);
-      if (!parsedGroup) {
-        await tgApi('sendMessage', {
-          chat_id: chatId,
-          text: '⚠️ Noto\'g\'ri format! Guruh ID (masalan: <code>-1001234567890</code>) yoki <code>@guruh_username</code> yuboring.',
-          parse_mode: 'HTML'
-        });
-        return;
-      }
-      try {
-        const chatInfo = await tgApi('getChat', { chat_id: parsedGroup });
-        const finalGroupId = String(chatInfo.id);
-        await collections.settings.updateOne({ _id: 'global' }, { $set: { groupId: finalGroupId } });
-        adminInputState.delete(userId);
-        await tgApi('sendMessage', {
-          chat_id: chatId,
-          text: `✅ Video guruhi saqlandi: <b>${escapeHtml(chatInfo.title || finalGroupId)}</b> (<code>${escapeHtml(finalGroupId)}</code>)`,
-          parse_mode: 'HTML',
-          reply_markup: getMainReplyKeyboard(userId)
-        });
-      } catch (err) {
-        await tgApi('sendMessage', {
-          chat_id: chatId,
-          text: `❌ Guruhga ulanib bo'lmadi: <code>${escapeHtml(err.message)}</code>\n\nBotni guruhga qo'shib admin qilganingizni tekshiring va qayta yuboring.`,
-          parse_mode: 'HTML'
-        });
-      }
-      return;
-    }
   }
 
   // /id
@@ -708,17 +522,6 @@ async function handlePrivateMessage(msg) {
     return;
   }
 
-  if (text.startsWith('/set_group ') && isAdmin(userId)) {
-    const parsedGroup = parseGroupInput(text.slice(11));
-    if (!parsedGroup) {
-      await tgApi('sendMessage', { chat_id: chatId, text: '⚠️ Masalan: <code>/set_group -1001234567890</code>', parse_mode: 'HTML' });
-      return;
-    }
-    await collections.settings.updateOne({ _id: 'global' }, { $set: { groupId: parsedGroup } });
-    await tgApi('sendMessage', { chat_id: chatId, text: `✅ Video guruhi: <code>${escapeHtml(parsedGroup)}</code>`, parse_mode: 'HTML' });
-    return;
-  }
-
   if (text.startsWith('/reset_user ') && isAdmin(userId)) {
     const targetStr = text.slice(12).trim();
     if (!/^\d{1,20}$/.test(targetStr)) {
@@ -726,9 +529,10 @@ async function handlePrivateMessage(msg) {
       return;
     }
     const targetId = Number.parseInt(targetStr, 10);
-    const { deletedParticipant, deletedPending } = await deleteUserSubmission(targetId);
-    if (deletedParticipant || deletedPending) {
-      await tgApi('sendMessage', { chat_id: chatId, text: `✅ <code>${targetId}</code> videosi o'chirildi va limiti tozalandi.`, parse_mode: 'HTML' });
+    const resP = await collections.participants.deleteOne({ userId: targetId });
+    const resPend = await collections.pending.deleteOne({ userId: targetId });
+    if (resP.deletedCount > 0 || resPend.deletedCount > 0) {
+      await tgApi('sendMessage', { chat_id: chatId, text: `✅ <code>${targetId}</code> limiti tozalandi.`, parse_mode: 'HTML' });
     } else {
       await tgApi('sendMessage', { chat_id: chatId, text: '⚠️ Bunday ID li qatnashchi topilmadi.' });
     }
@@ -745,19 +549,16 @@ async function handlePrivateMessage(msg) {
         text: pend
           ? '⏳ Videongiz hozirda admin tasdig\'ini kutmoqda.'
           : 'Siz hali video yubormagansiz. «🎬 Video yuborish» tugmasini bosing.',
-        reply_markup: pend ? getResubmitKeyboard() : getMainReplyKeyboard(userId)
+        reply_markup: getMainReplyKeyboard(userId)
       });
       return;
     }
-    const stats = await getParticipantVoteStats(p.number);
+    const voteCount = await collections.votes.countDocuments({ participantNumber: p.number });
     await tgApi('sendMessage', {
       chat_id: chatId,
-      text:
-        `🎬 Sizning tartib raqamingiz: <b>№${p.number}</b>\n` +
-        `⭐ Jami ball: <b>${stats.totalScore}</b>\n` +
-        `📊 O'rtacha baho: <b>${stats.avgScore.toFixed(1)}/10</b> (${stats.count} ta baho)`,
+      text: `🎬 Sizning tartib raqamingiz: <b>№${p.number}</b>\n❤️ Ovozlar soni: <b>${voteCount} ta</b>`,
       parse_mode: 'HTML',
-      reply_markup: getResubmitKeyboard()
+      reply_markup: getMainReplyKeyboard(userId)
     });
     return;
   }
@@ -771,7 +572,7 @@ async function handlePrivateMessage(msg) {
     let out = '🏆 <b>Eng ko\'p ovoz olganlar (Top-5)</b>\n\n';
     top.forEach((r, idx) => {
       const uname = r.username ? ` (@${escapeHtml(r.username)})` : '';
-      out += `${idx + 1}. <b>№${r.number}</b> — ${escapeHtml(r.name)}${uname} — ⭐ <b>${r.totalScore} ball</b> (${r.avgScore.toFixed(1)}/10, ${r.votes} ta)\n`;
+      out += `${idx + 1}. <b>№${r.number}</b> — ${escapeHtml(r.name)}${uname} — ❤️ <b>${r.votes}</b>\n`;
     });
     await tgApi('sendMessage', { chat_id: chatId, text: out, parse_mode: 'HTML' });
     return;
@@ -797,7 +598,7 @@ async function handlePrivateMessage(msg) {
         chat_id: chatId,
         text: `✅ Siz allaqachon video yuborgansiz!\nSizning guruhdagi tartib raqamingiz: <b>№${existing.number}</b>`,
         parse_mode: 'HTML',
-        reply_markup: getResubmitKeyboard()
+        reply_markup: getMainReplyKeyboard(userId)
       });
       return;
     }
@@ -807,7 +608,7 @@ async function handlePrivateMessage(msg) {
       await tgApi('sendMessage', {
         chat_id: chatId,
         text: '⏳ Videongiz hozirda admin tasdig\'ini kutmoqda.',
-        reply_markup: getResubmitKeyboard()
+        reply_markup: getMainReplyKeyboard(userId)
       });
       return;
     }
@@ -842,7 +643,7 @@ async function handlePrivateMessage(msg) {
   }
 
   // Video qabul qilish
-  if (videoMedia) {
+  if (msg.video) {
     if (processingUsers.has(userId)) return;
     processingUsers.add(userId);
 
@@ -857,20 +658,15 @@ async function handlePrivateMessage(msg) {
       if (existing) {
         await tgApi('sendMessage', {
           chat_id: chatId,
-          text: `❌ Har bir ishtirokchi faqat <b>1 ta</b> video yubora oladi.\nSizning tartib raqamingiz: <b>№${existing.number}</b>\n\nYangi video yuklash uchun avval oldingisini o'chiring:`,
-          parse_mode: 'HTML',
-          reply_markup: getResubmitKeyboard()
+          text: `❌ Har bir ishtirokchi faqat <b>1 ta</b> video yubora oladi.\nSizning tartib raqamingiz: <b>№${existing.number}</b>`,
+          parse_mode: 'HTML'
         });
         return;
       }
 
       const pend = await collections.pending.findOne({ userId });
       if (pend) {
-        await tgApi('sendMessage', {
-          chat_id: chatId,
-          text: '⏳ Videongiz admin tasdig\'ini kutmoqda.\n\nBoshqa video yuklash uchun oldingisini bekor qilishingiz mumkin:',
-          reply_markup: getResubmitKeyboard()
-        });
+        await tgApi('sendMessage', { chat_id: chatId, text: '⏳ Videongiz admin tasdig\'ini kutmoqda.' });
         return;
       }
 
@@ -884,8 +680,8 @@ async function handlePrivateMessage(msg) {
         return;
       }
 
-      const duration = videoMedia.duration ?? 0;
-      const fileSize = videoMedia.file_size ?? 0;
+      const duration = msg.video.duration ?? 0;
+      const fileSize = msg.video.file_size ?? 0;
       const maxBytes = settings.maxSizeMb * 1024 * 1024;
 
       if (duration > settings.maxDurationSec) {
@@ -911,8 +707,7 @@ async function handlePrivateMessage(msg) {
         userId,
         name: formatUserName(user),
         username: user.username || null,
-        fileId: videoMedia.file_id,
-        isDocument: isVideoDoc,
+        fileId: msg.video.file_id,
         caption: msg.caption || '',
         submittedAt: new Date()
       };
@@ -933,9 +728,9 @@ async function handlePrivateMessage(msg) {
         };
 
         for (const admId of CONFIG.ADMIN_IDS) {
-          tgApi(isVideoDoc ? 'sendDocument' : 'sendVideo', {
+          tgApi('sendVideo', {
             chat_id: admId,
-            [isVideoDoc ? 'document' : 'video']: entry.fileId,
+            video: entry.fileId,
             caption: modCaption,
             parse_mode: 'HTML',
             reply_markup: modKb
@@ -956,25 +751,11 @@ async function handlePrivateMessage(msg) {
         });
       }
     } catch (err) {
-      console.error('Videoni qayta ishlashda xatolik:', err.message, err.errorCode || '', err.parameters || '');
-      const userMsg = isAdmin(userId)
-        ? `⚠️ Xatolik yuz berdi: <code>${escapeHtml(err.message)}</code>`
-        : '⚠️ Xatolik yuz berdi. Birozdan so\'ng qayta urinib ko\'ring.';
+      console.error('Videoni qayta ishlashda xatolik:', err.message);
       await tgApi('sendMessage', {
         chat_id: chatId,
-        text: userMsg,
-        parse_mode: isAdmin(userId) ? 'HTML' : undefined
+        text: '⚠️ Xatolik yuz berdi. Birozdan so\'ng qayta urinib ko\'ring.'
       }).catch(() => {});
-
-      if (!isAdmin(userId)) {
-        for (const admId of CONFIG.ADMIN_IDS) {
-          tgApi('sendMessage', {
-            chat_id: admId,
-            text: `⚠️ <b>Bot xatoligi</b> (user: <code>${userId}</code>)\nSabab: <code>${escapeHtml(err.message)}</code>`,
-            parse_mode: 'HTML'
-          }).catch(() => {});
-        }
-      }
     } finally {
       processingUsers.delete(userId);
     }
@@ -1003,8 +784,7 @@ async function handleGroupMessage(msg) {
     return;
   }
 
-  const settings = await getSettings();
-  if (CONFIG.DELETE_DIRECT_GROUP_VIDEOS && settings.groupId && String(chatId) === String(settings.groupId) && msg.video) {
+  if (CONFIG.DELETE_DIRECT_GROUP_VIDEOS && String(chatId) === String(CONFIG.GROUP_ID) && msg.video) {
     if (msg.from && !msg.from.is_bot && !isAdmin(msg.from.id)) {
       tgApi('deleteMessage', { chat_id: chatId, message_id: msg.message_id })
         .catch((err) => console.error('Videoni o\'chirishda xatolik:', err.message));
@@ -1069,97 +849,6 @@ async function handleCallbackQuery(query) {
     return;
   }
 
-  // Videoni o'chirib qayta yuklash
-  if (data.startsWith('resubmit:')) {
-    const step = data.slice(9);
-    const chatId = query.message?.chat?.id ?? userId;
-
-    if (step === 'cancel') {
-      await tgApi('answerCallbackQuery', { callback_query_id: query.id, text: 'Bekor qilindi.' }).catch(() => {});
-      if (query.message) {
-        await tgApi('editMessageReplyMarkup', {
-          chat_id: chatId,
-          message_id: query.message.message_id,
-          reply_markup: { inline_keyboard: [] }
-        }).catch(() => {});
-      }
-      return;
-    }
-
-    const settings = await getSettings();
-    if (!settings.isOpen) {
-      await tgApi('answerCallbackQuery', {
-        callback_query_id: query.id,
-        text: '🔴 Qabul yopilganligi sababli videoni o\'chirib bo\'lmaydi.',
-        show_alert: true
-      });
-      return;
-    }
-
-    if (step === 'ask') {
-      const existing = await collections.participants.findOne({ userId });
-      const pend = await collections.pending.findOne({ userId });
-      if (!existing && !pend) {
-        await tgApi('answerCallbackQuery', {
-          callback_query_id: query.id,
-          text: 'Sizda faol video topilmadi. Yangi video yuborishingiz mumkin!',
-          show_alert: true
-        });
-        return;
-      }
-      await tgApi('answerCallbackQuery', { callback_query_id: query.id }).catch(() => {});
-      const warnText = existing
-        ? `⚠️ Guruhdagi <b>№${existing.number}</b> videongiz va barcha baholari o'chiriladi.\n\nRostdan ham o'chirib qayta yuklamoqchimisiz?`
-        : '⚠️ Tasdiq kutayotgan videongiz bekor qilinadi.\n\nRostdan ham o\'chirib qayta yuklamoqchimisiz?';
-      await tgApi('sendMessage', {
-        chat_id: chatId,
-        text: warnText,
-        parse_mode: 'HTML',
-        reply_markup: {
-          inline_keyboard: [[
-            { text: '✅ Ha, o\'chirish', callback_data: 'resubmit:confirm' },
-            { text: '❌ Yo\'q', callback_data: 'resubmit:cancel' }
-          ]]
-        }
-      });
-      return;
-    }
-
-    if (step === 'confirm') {
-      if (processingUsers.has(userId)) return;
-      processingUsers.add(userId);
-      try {
-        const { deletedParticipant, deletedPending } = await deleteUserSubmission(userId);
-        if (!deletedParticipant && !deletedPending) {
-          await tgApi('answerCallbackQuery', {
-            callback_query_id: query.id,
-            text: 'Video allaqachon o\'chirilgan.',
-            show_alert: true
-          });
-          return;
-        }
-        await tgApi('answerCallbackQuery', { callback_query_id: query.id, text: '✅ Video o\'chirildi!' });
-        if (query.message) {
-          await tgApi('editMessageText', {
-            chat_id: chatId,
-            message_id: query.message.message_id,
-            text: '🗑 Oldingi videongiz o\'chirildi.'
-          }).catch(() => {});
-        }
-        await tgApi('sendMessage', {
-          chat_id: chatId,
-          text: `✅ Endi yangi <b>1 ta video</b> yuborishingiz mumkin (maksimal <b>${settings.maxDurationSec} soniya</b>, <b>${settings.maxSizeMb} MB</b> gacha).`,
-          parse_mode: 'HTML',
-          reply_markup: getMainReplyKeyboard(userId)
-        });
-      } finally {
-        processingUsers.delete(userId);
-      }
-      return;
-    }
-    return;
-  }
-
   // Admin panel tugmalari
   if (data.startsWith('adm:')) {
     if (!isAdmin(userId)) {
@@ -1181,7 +870,7 @@ async function handleCallbackQuery(query) {
           `📌 Holat: <b>${settings.isOpen ? '🟢 Ochiq' : '🔴 Yopiq'}</b>\n` +
           `👥 Qatnashchilar: <b>${total} ta</b>\n` +
           `⏳ Kutayotganlar: <b>${pendingCount} ta</b>\n` +
-          `⭐ Baholar: <b>${voteCount} ta</b>\n` +
+          `❤️ Ovozlar: <b>${voteCount} ta</b>\n` +
           `📏 Video limiti: <b>${settings.maxSizeMb} MB / ${settings.maxDurationSec} soniya</b>`,
         parse_mode: 'HTML'
       });
@@ -1194,7 +883,7 @@ async function handleCallbackQuery(query) {
       let out = '🏆 <b>Top-10 ishtirokchi</b>\n\n';
       top.forEach((r, idx) => {
         const uname = r.username ? ` (@${escapeHtml(r.username)})` : '';
-        out += `${idx + 1}. <b>№${r.number}</b> — ${escapeHtml(r.name)}${uname} — ⭐ <b>${r.totalScore} ball</b> (${r.avgScore.toFixed(1)}/10, ${r.votes} ta)\n`;
+        out += `${idx + 1}. <b>№${r.number}</b> — ${escapeHtml(r.name)}${uname} — ❤️ <b>${r.votes}</b>\n`;
       });
       await tgApi('sendMessage', { chat_id: query.message.chat.id, text: out, parse_mode: 'HTML' });
     } else if (action === 'open' || action === 'close') {
@@ -1223,18 +912,6 @@ async function handleCallbackQuery(query) {
       await tgApi('sendMessage', {
         chat_id: query.message.chat.id,
         text: '⏱ Yangi maksimal video davomiyligini <b>soniyada</b> kiriting (masalan: <code>90</code>):',
-        parse_mode: 'HTML',
-        reply_markup: { keyboard: [[{ text: '❌ Bekor qilish' }]], resize_keyboard: true, one_time_keyboard: true }
-      });
-    } else if (action === 'set_group') {
-      adminInputState.set(userId, 'await_group');
-      const settings = await getSettings();
-      await tgApi('sendMessage', {
-        chat_id: query.message.chat.id,
-        text:
-          `💬 Hozirgi video guruhi: <code>${escapeHtml(settings.groupId || 'Kiritilmagan')}</code>\n\n` +
-          `Yangi guruh ID sini yuboring (masalan: <code>-1001234567890</code>).\n` +
-          `💡 Guruh ID sini bilish uchun botni guruhga qo'shib <code>/id</code> yozing.`,
         parse_mode: 'HTML',
         reply_markup: { keyboard: [[{ text: '❌ Bekor qilish' }]], resize_keyboard: true, one_time_keyboard: true }
       });
@@ -1293,37 +970,11 @@ async function handleCallbackQuery(query) {
     return;
   }
 
-  // Baholash ma'lumoti
-  if (data.startsWith('rate_info:') && CONFIG.ENABLE_VOTING) {
-    const numStr = data.slice(10);
+  // Ovoz berish
+  if (data.startsWith('vote:') && CONFIG.ENABLE_VOTING) {
+    const numStr = data.slice(5);
     if (!/^\d{1,10}$/.test(numStr)) return;
     const targetNum = Number.parseInt(numStr, 10);
-    const stats = await getParticipantVoteStats(targetNum);
-    await tgApi('answerCallbackQuery', {
-      callback_query_id: query.id,
-      text: `⭐ №${targetNum}: o'rtacha ${stats.avgScore.toFixed(1)}/10 (${stats.totalScore} ball, ${stats.count} ta baho). Pastdagi 1-10 tugmalardan birini bosing!`,
-      show_alert: true
-    }).catch(() => {});
-    return;
-  }
-
-  // Baholash (1 dan 10 gacha)
-  if ((data.startsWith('rate:') || data.startsWith('vote:')) && CONFIG.ENABLE_VOTING) {
-    let targetNum = 0;
-    let score = 10;
-
-    if (data.startsWith('rate:')) {
-      const parts = data.split(':');
-      if (parts.length !== 3 || !/^\d{1,10}$/.test(parts[1]) || !/^\d{1,2}$/.test(parts[2])) return;
-      targetNum = Number.parseInt(parts[1], 10);
-      score = Number.parseInt(parts[2], 10);
-      if (score < 1 || score > 10) return;
-    } else {
-      const numStr = data.slice(5);
-      if (!/^\d{1,10}$/.test(numStr)) return;
-      targetNum = Number.parseInt(numStr, 10);
-      score = 1;
-    }
 
     if (processingVotes.has(userId)) return;
     processingVotes.add(userId);
@@ -1338,17 +989,17 @@ async function handleCallbackQuery(query) {
       if (missing.length > 0) {
         await tgApi('answerCallbackQuery', {
           callback_query_id: query.id,
-          text: '⚠️ Baho berish uchun avval kanalga obuna bo\'ling!',
+          text: '⚠️ Ovoz berish uchun avval kanalga obuna bo\'ling!',
           show_alert: true
         });
         return;
       }
 
-      const existingVote = await collections.votes.findOne({ voterId: userId, participantNumber: targetNum });
+      const existingVote = await collections.votes.findOne({ voterId: userId });
       if (existingVote) {
         await tgApi('answerCallbackQuery', {
           callback_query_id: query.id,
-          text: `Siz №${targetNum} ga allaqachon ${existingVote.score ?? 1}/10 baho bergansiz!`,
+          text: `Siz allaqachon №${existingVote.participantNumber} ga ovoz bergansiz!`,
           show_alert: true
         });
         return;
@@ -1357,21 +1008,20 @@ async function handleCallbackQuery(query) {
       await collections.votes.insertOne({
         voterId: userId,
         participantNumber: targetNum,
-        score,
         votedAt: new Date()
       });
 
-      const stats = await getParticipantVoteStats(targetNum);
+      const newCount = await collections.votes.countDocuments({ participantNumber: targetNum });
       await tgApi('answerCallbackQuery', {
         callback_query_id: query.id,
-        text: `⭐ №${targetNum} ga ${score}/10 baho berdingiz!`
+        text: `❤️ №${targetNum} ga ovozingiz qabul qilindi!`
       });
 
       if (query.message) {
         await tgApi('editMessageReplyMarkup', {
           chat_id: query.message.chat.id,
           message_id: query.message.message_id,
-          reply_markup: getVoteKeyboard(targetNum, stats)
+          reply_markup: getVoteKeyboard(targetNum, newCount)
         }).catch(() => {});
       }
     } finally {
@@ -1417,7 +1067,7 @@ async function handleCallbackQuery(query) {
         }).catch(() => {});
       } catch (err) {
         await collections.pending.insertOne(entry).catch(() => {});
-        await tgApi('answerCallbackQuery', { callback_query_id: query.id, text: `❌ Guruhga yuborishda xatolik: ${err.message}`.slice(0, 190), show_alert: true });
+        await tgApi('answerCallbackQuery', { callback_query_id: query.id, text: '❌ Guruhga yuborishda xatolik!', show_alert: true });
       }
     } else {
       await tgApi('answerCallbackQuery', { callback_query_id: query.id, text: '❌ Rad etildi' });
@@ -1538,7 +1188,7 @@ async function renderAdminDashboard() {
       <td>${escapeHtml(p.name)}</td>
       <td>${p.username ? '@' + escapeHtml(p.username) : '—'}</td>
       <td><code>${p.userId}</code></td>
-      <td>⭐ ${p.totalScore} ball (${p.avgScore.toFixed(1)}/10, ${p.votes} ta)</td>
+      <td>❤️ ${p.votes}</td>
       <td>
         <form method="POST" action="/admin/reset" style="margin:0">
           <input type="hidden" name="userId" value="${p.userId}">
@@ -1579,7 +1229,7 @@ th{color:#94a3b8;font-weight:600}
   <div class="grid">
     <div class="stat">Qabul holati<b>${settings.isOpen ? '🟢 Ochiq' : '🔴 Yopiq'}</b></div>
     <div class="stat">Qatnashchilar<b>${list.length} ta</b></div>
-    <div class="stat">Jami baholar<b>${totalVotes} ta</b></div>
+    <div class="stat">Jami ovozlar<b>${totalVotes} ta</b></div>
     <div class="stat">Kutayotganlar<b>${pendingCount} ta</b></div>
   </div>
 
@@ -1594,10 +1244,6 @@ th{color:#94a3b8;font-weight:600}
         <div>
           <label>Maksimal davomiylik (soniya)</label>
           <input type="number" name="maxDurationSec" min="5" max="3600" value="${settings.maxDurationSec}" required>
-        </div>
-        <div>
-          <label>Video guruhi (GROUP_ID)</label>
-          <input type="text" name="groupId" placeholder="-100..." value="${escapeHtml(settings.groupId || '')}" style="padding:9px 10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;width:180px">
         </div>
         <button type="submit">💾 Saqlash</button>
       </form>
@@ -1635,7 +1281,7 @@ th{color:#94a3b8;font-weight:600}
   <div class="panel" style="overflow-x:auto">
     <h2 style="margin:0 0 12px;font-size:16px">👥 Qatnashchilar ro'yxati</h2>
     <table>
-      <thead><tr><th>№</th><th>Ism</th><th>Username</th><th>User ID</th><th>Baho</th><th>Amal</th></tr></thead>
+      <thead><tr><th>№</th><th>Ism</th><th>Username</th><th>User ID</th><th>Ovoz</th><th>Amal</th></tr></thead>
       <tbody>${rowsHtml || '<tr><td colspan="6">Hali qatnashchilar yo\'q</td></tr>'}</tbody>
     </table>
   </div>
@@ -1711,10 +1357,10 @@ function startHttpServer() {
 
         if (req.method === 'GET' && urlPath === '/admin/export.csv') {
           const list = await getTopParticipants(5000);
-          let csv = 'Raqam,Ism,Username,UserID,JamiBall,OrtachaBaho,BaholarSoni\n';
+          let csv = 'Raqam,Ism,Username,UserID,Ovozlar\n';
           for (const p of list) {
             const safeName = `"${String(p.name).replaceAll('"', '""')}"`;
-            csv += `${p.number},${safeName},${p.username || ''},${p.userId},${p.totalScore},${p.avgScore},${p.votes}\n`;
+            csv += `${p.number},${safeName},${p.username || ''},${p.userId},${p.votes}\n`;
           }
           res.writeHead(200, {
             'Content-Type': 'text/csv; charset=utf-8',
@@ -1728,14 +1374,8 @@ function startHttpServer() {
           const form = await readFormBody(req);
           const mb = Number.parseInt(form.get('maxSizeMb') || '', 10);
           const sec = Number.parseInt(form.get('maxDurationSec') || '', 10);
-          const rawGroup = (form.get('groupId') || '').trim();
-          const parsedGroup = rawGroup ? parseGroupInput(rawGroup) : '';
           if (Number.isInteger(mb) && mb >= 1 && mb <= 2000 && Number.isInteger(sec) && sec >= 5 && sec <= 3600) {
-            const updateFields = { maxSizeMb: mb, maxDurationSec: sec };
-            if (parsedGroup !== null) {
-              updateFields.groupId = parsedGroup;
-            }
-            await collections.settings.updateOne({ _id: 'global' }, { $set: updateFields });
+            await collections.settings.updateOne({ _id: 'global' }, { $set: { maxSizeMb: mb, maxDurationSec: sec } });
           }
           res.writeHead(302, { Location: '/admin' });
           res.end();
@@ -1786,7 +1426,8 @@ function startHttpServer() {
           const uidStr = form.get('userId') || '';
           if (/^\d{1,20}$/.test(uidStr)) {
             const uid = Number.parseInt(uidStr, 10);
-            await deleteUserSubmission(uid);
+            await collections.participants.deleteOne({ userId: uid });
+            await collections.pending.deleteOne({ userId: uid });
           }
           res.writeHead(302, { Location: '/admin' });
           res.end();
@@ -1841,18 +1482,6 @@ async function main() {
   const me = await tgApi('getMe', {});
   botUsername = me.username || '';
   console.log(`✅ Bot ishga tushdi: @${botUsername} (Node.js ${process.version})`);
-
-  const initSettings = await getSettings();
-  if (!initSettings.groupId || initSettings.groupId === '-1001234567890') {
-    console.warn('⚠️ DIQQAT: GROUP_ID sozlanmagan! Videolar guruhga yuborilmaydi.');
-  } else {
-    try {
-      const grp = await tgApi('getChat', { chat_id: initSettings.groupId });
-      console.log(`✅ Video guruhi ulandi: ${grp.title || grp.id} (${grp.id})`);
-    } catch (e) {
-      console.error(`⚠️ GURUHNI TEKSHIRISHDA XATOLIK (${initSettings.groupId}): ${e.message}`);
-    }
-  }
 
   while (isRunning) {
     try {
