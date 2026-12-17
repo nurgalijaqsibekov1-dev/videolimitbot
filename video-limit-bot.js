@@ -113,7 +113,8 @@ async function initMongo() {
     participants: db.collection('participants'),
     pending: db.collection('pending'),
     votes: db.collection('votes'),
-    evaluations: db.collection('evaluations')
+    evaluations: db.collection('evaluations'),
+    users: db.collection('users')
   };
 
   // Hech qanday ma'lumot avtomatik o'chirilmaydi (xavfsizlik uchun)
@@ -124,7 +125,8 @@ async function initMongo() {
     [collections.pending, { userId: 1 }, { unique: true }],
     [collections.votes, { voterId: 1 }, { unique: true }],
     [collections.votes, { participantNumber: 1 }, {}],
-    [collections.evaluations, { participantNumber: 1, evaluatorId: 1 }, { unique: true }]
+    [collections.evaluations, { participantNumber: 1, evaluatorId: 1 }, { unique: true }],
+    [collections.users, { userId: 1 }, { unique: true }]
   ];
   for (const [col, keys, opts] of indexTasks) {
     try {
@@ -342,6 +344,9 @@ function buildAdminInlineKeyboard(settings) {
     ],
     [
       { text: `📢 Kanallar (${(settings.channels || []).length} ta)`, callback_data: 'adm:channels' },
+      { text: '📣 Xabar tarqatish', callback_data: 'adm:broadcast' }
+    ],
+    [
       toggleBtn
     ]
   ];
@@ -351,6 +356,78 @@ function buildAdminInlineKeyboard(settings) {
     rows.push([{ text: '🌐 Veb Admin Panelni ochish', url: `${cleanUrl}/admin` }]);
   }
   return { inline_keyboard: rows };
+}
+
+async function getAllBroadcastUserIds() {
+  const [uDocs, pDocs, pendDocs] = await Promise.all([
+    collections.users.find({}, { projection: { userId: 1 } }).toArray(),
+    collections.participants.find({}, { projection: { userId: 1 } }).toArray(),
+    collections.pending.find({}, { projection: { userId: 1 } }).toArray()
+  ]);
+  const ids = new Set();
+  for (const d of [...uDocs, ...pDocs, ...pendDocs]) {
+    if (Number.isInteger(d.userId) && d.userId > 0) ids.add(d.userId);
+  }
+  return Array.from(ids);
+}
+
+async function runBroadcastCopy(fromChatId, messageId, adminChatId) {
+  const userIds = await getAllBroadcastUserIds();
+  let ok = 0;
+  let fail = 0;
+  await tgApi('sendMessage', {
+    chat_id: adminChatId,
+    text: `📢 Broadcast boshlandi: <b>${userIds.length} ta</b> foydalanuvchiga yuborilmoqda...`,
+    parse_mode: 'HTML'
+  }).catch(() => {});
+
+  for (const uid of userIds) {
+    try {
+      await tgApi('copyMessage', {
+        chat_id: uid,
+        from_chat_id: fromChatId,
+        message_id: messageId
+      });
+      ok += 1;
+    } catch {
+      fail += 1;
+    }
+    await new Promise((r) => setTimeout(r, 45));
+  }
+
+  await tgApi('sendMessage', {
+    chat_id: adminChatId,
+    text: `✅ <b>Broadcast yakunlandi!</b>\n\n📨 Yetkazildi: <b>${ok} ta</b>\n❌ Yetib bormadi (bloklagan/topilmadi): <b>${fail} ta</b>`,
+    parse_mode: 'HTML'
+  }).catch(() => {});
+  return { ok, fail, total: userIds.length };
+}
+
+async function runBroadcastText(text, adminChatId = null) {
+  const userIds = await getAllBroadcastUserIds();
+  let ok = 0;
+  let fail = 0;
+  for (const uid of userIds) {
+    try {
+      await tgApi('sendMessage', {
+        chat_id: uid,
+        text,
+        parse_mode: 'HTML'
+      });
+      ok += 1;
+    } catch {
+      fail += 1;
+    }
+    await new Promise((r) => setTimeout(r, 45));
+  }
+  if (adminChatId) {
+    await tgApi('sendMessage', {
+      chat_id: adminChatId,
+      text: `✅ <b>Veb Broadcast yakunlandi!</b>\n📨 Yetkazildi: <b>${ok} ta</b>\n❌ Xato: <b>${fail} ta</b>`,
+      parse_mode: 'HTML'
+    }).catch(() => {});
+  }
+  return { ok, fail, total: userIds.length };
 }
 
 async function sendAdminPanel(chatId) {
@@ -582,7 +659,40 @@ async function handlePrivateMessage(msg) {
 
   if (!isAdmin(userId) && isRateLimited(userId)) return;
 
+  collections.users.updateOne(
+    { userId },
+    {
+      $set: {
+        userId,
+        name: formatUserName(user),
+        username: user.username || null,
+        lastSeenAt: new Date()
+      }
+    },
+    { upsert: true }
+  ).catch(() => {});
+
   // Admin kiritish holati
+  if (isAdmin(userId) && adminInputState.get(userId) === 'await_broadcast' && (!text || !text.startsWith('/'))) {
+    if (text === '❌ Bekor qilish') {
+      adminInputState.delete(userId);
+      await tgApi('sendMessage', {
+        chat_id: chatId,
+        text: 'Broadcast bekor qilindi.',
+        reply_markup: getMainReplyKeyboard(userId)
+      });
+      return;
+    }
+    adminInputState.delete(userId);
+    await tgApi('sendMessage', {
+      chat_id: chatId,
+      text: '⏳ Xabar qabul qilindi, tarqatish boshlanmoqda...',
+      reply_markup: getMainReplyKeyboard(userId)
+    });
+    runBroadcastCopy(chatId, msg.message_id, chatId).catch((e) => console.error('Broadcast xatolik:', e.message));
+    return;
+  }
+
   if (isAdmin(userId) && adminInputState.has(userId) && text && !text.startsWith('/')) {
     const state = adminInputState.get(userId);
     const mode = typeof state === 'string' ? state : state.mode;
@@ -745,6 +855,18 @@ async function handlePrivateMessage(msg) {
   }
 
   // Admin panel tugmasi yoki /admin
+  if (text === '/broadcast' && isAdmin(userId)) {
+    adminInputState.set(userId, 'await_broadcast');
+    const totalUsers = (await getAllBroadcastUserIds()).length;
+    await tgApi('sendMessage', {
+      chat_id: chatId,
+      text: `📣 <b>Xabar tarqatish (Broadcast)</b>\n\nHozir bazada jami <b>${totalUsers} ta</b> foydalanuvchi bor.\nTarqatmoqchi bo'lgan xabaringizni yuboring (matn, rasm, video yoki boshqa media):`,
+      parse_mode: 'HTML',
+      reply_markup: { keyboard: [[{ text: '❌ Bekor qilish' }]], resize_keyboard: true, one_time_keyboard: true }
+    });
+    return;
+  }
+
   if (text === '⚙️ Admin panel' || text === '/admin') {
     if (!isAdmin(userId)) {
       await tgApi('sendMessage', { chat_id: chatId, text: '⛔ Bu bo\'lim faqat adminlar uchun.' });
@@ -1462,6 +1584,15 @@ async function handleCallbackQuery(query) {
         parse_mode: 'HTML',
         reply_markup: { keyboard: [[{ text: '❌ Bekor qilish' }]], resize_keyboard: true, one_time_keyboard: true }
       });
+    } else if (action === 'broadcast') {
+      adminInputState.set(userId, 'await_broadcast');
+      const totalUsers = (await getAllBroadcastUserIds()).length;
+      await tgApi('sendMessage', {
+        chat_id: query.message.chat.id,
+        text: `📣 <b>Xabar tarqatish (Broadcast)</b>\n\nHozir bazada jami <b>${totalUsers} ta</b> foydalanuvchi bor.\nTarqatmoqchi bo'lgan xabaringizni yuboring (matn, rasm, video yoki boshqa media):`,
+        parse_mode: 'HTML',
+        reply_markup: { keyboard: [[{ text: '❌ Bekor qilish' }]], resize_keyboard: true, one_time_keyboard: true }
+      });
     } else if (action === 'pending') {
       const pendCount = await collections.pending.countDocuments();
       await tgApi('sendMessage', {
@@ -1900,6 +2031,14 @@ th{color:#94a3b8;font-weight:600}
     </div>
   </div>
 
+  <div class="panel">
+    <h2 style="margin:0 0 10px;font-size:16px">📣 Barchaga xabar yuborish (Broadcast)</h2>
+    <form method="POST" action="/admin/broadcast">
+      <textarea name="message" rows="3" placeholder="Barcha foydalanuvchilarga yuboriladigan xabar (HTML ruxsat: &lt;b&gt;qalin&lt;/b&gt;)..." required style="width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;margin-bottom:10px;font-family:inherit"></textarea>
+      <button type="submit" class="btn-ok">📨 Hammaga yuborish</button>
+    </form>
+  </div>
+
   <div class="panel" style="overflow-x:auto">
     <h2 style="margin:0 0 12px;font-size:16px">📢 Majburiy obuna kanallari</h2>
     <form method="POST" action="/admin/channels/add" class="row" style="margin-bottom:14px">
@@ -2244,6 +2383,18 @@ function startHttpServer() {
           const sec = Number.parseInt(form.get('maxDurationSec') || '', 10);
           if (Number.isInteger(mb) && mb >= 1 && mb <= 2000 && Number.isInteger(sec) && sec >= 5 && sec <= 3600) {
             await collections.settings.updateOne({ _id: 'global' }, { $set: { maxSizeMb: mb, maxDurationSec: sec } });
+          }
+          res.writeHead(302, { Location: '/admin' });
+          res.end();
+          return;
+        }
+
+        if (req.method === 'POST' && urlPath === '/admin/broadcast') {
+          const form = await readFormBody(req, 65536);
+          const message = (form.get('message') || '').trim();
+          if (message) {
+            const adminChatId = CONFIG.ADMIN_IDS.length > 0 ? CONFIG.ADMIN_IDS[0] : null;
+            runBroadcastText(message, adminChatId).catch((e) => console.error('Veb broadcast xatolik:', e.message));
           }
           res.writeHead(302, { Location: '/admin' });
           res.end();
