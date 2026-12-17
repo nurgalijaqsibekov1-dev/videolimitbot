@@ -2324,7 +2324,7 @@ th{color:#94a3b8;font-weight:600}
       </form>
       <form method="POST" action="/admin/maintenance" style="margin:0">
         <button type="submit" class="${settings.maintenanceMode ? 'btn-ok' : 'btn-danger'}" style="${settings.maintenanceMode ? '' : 'background:#d97706'}">
-          ${settings.maintenanceMode ? '✅ Texnik ishlarni o'chirish' : '🛠 Texnik ishlarni yoqish'}
+          ${settings.maintenanceMode ? "✅ Texnik ishlarni o'chirish" : '🛠 Texnik ishlarni yoqish'}
         </button>
       </form>
     </div>
