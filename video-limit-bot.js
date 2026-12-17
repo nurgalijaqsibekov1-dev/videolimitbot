@@ -145,6 +145,7 @@ async function initMongo() {
     {
       $setOnInsert: {
         isOpen: true,
+        maintenanceMode: false,
         counter: 0,
         maxDurationSec: CONFIG.DEFAULT_MAX_DURATION_SEC,
         maxSizeMb: CONFIG.DEFAULT_MAX_SIZE_MB,
@@ -161,6 +162,7 @@ async function getSettings() {
   const doc = await collections.settings.findOne({ _id: 'global' });
   return {
     isOpen: doc?.isOpen ?? true,
+    maintenanceMode: Boolean(doc?.maintenanceMode),
     counter: doc?.counter ?? 0,
     maxDurationSec: doc?.maxDurationSec ?? CONFIG.DEFAULT_MAX_DURATION_SEC,
     maxSizeMb: doc?.maxSizeMb ?? CONFIG.DEFAULT_MAX_SIZE_MB,
@@ -349,6 +351,11 @@ function buildAdminInlineKeyboard(settings) {
     [
       { text: '💾 Backup olish', callback_data: 'adm:backup' },
       toggleBtn
+    ],
+    [
+      settings.maintenanceMode
+        ? { text: '✅ Texnik ishlarni o\'chirish', callback_data: 'adm:maint_off' }
+        : { text: '🛠 Texnik ishlarni yoqish', callback_data: 'adm:maint_on' }
     ]
   ];
 
@@ -572,6 +579,65 @@ function startBackupScheduler() {
   }, 30000);
 }
 
+async function notifyParticipantsOnMaintenance(adminChatId = null) {
+  const ranked = await getTopParticipants(10000);
+  const total = ranked.length;
+  let ok = 0;
+  let fail = 0;
+
+  for (let i = 0; i < ranked.length; i++) {
+    const p = ranked[i];
+    const rank = i + 1;
+    let msg =
+      `🛠 <b>Texnik ishlar rejimi yoqildi</b>\n\n` +
+      `Bot kodlari yangilanayotgani sababli qabul va ovoz berish vaqtincha to'xtatildi.\n\n` +
+      `📊 <b>Sizning joriy natijangiz:</b>\n` +
+      `• Tartib raqamingiz: <b>№${p.number}</b>\n` +
+      `• Hozirgi o'rningiz: <b>#${rank} / ${total}</b>\n` +
+      `• Ovozlar soni: <b>❤️ ${p.votes} ta</b>\n`;
+
+    if (p.evaluations && p.evaluations.length > 0) {
+      msg += `\n📝 <b>Sizning baholaringiz:</b>\n`;
+      p.evaluations.forEach((ev, idx) => {
+        msg += `${idx + 1}. <b>${escapeHtml(ev.evaluatorName)}</b> — ⭐ <b>${escapeHtml(ev.score)}</b>\n   <i>${escapeHtml(ev.reason.slice(0, 200))}</i>\n`;
+      });
+    } else {
+      msg += `\n📝 <i>Hozircha baholanmagan.</i>\n`;
+    }
+
+    msg += `\n⏳ Tez orada bot yana ishga tushadi.`;
+
+    try {
+      await tgApi('sendMessage', {
+        chat_id: p.userId,
+        text: msg,
+        parse_mode: 'HTML'
+      });
+      ok += 1;
+    } catch {
+      fail += 1;
+    }
+    await new Promise((r) => setTimeout(r, 45));
+  }
+
+  if (adminChatId) {
+    await tgApi('sendMessage', {
+      chat_id: adminChatId,
+      text: `🛠 <b>Texnik ishlar xabarnomasi yakunlandi!</b>\n📨 Yetkazildi: <b>${ok} ta</b>\n❌ Yetib bormadi: <b>${fail} ta</b>`,
+      parse_mode: 'HTML'
+    }).catch(() => {});
+  }
+}
+
+async function enableMaintenanceMode(triggerAdminChatId = null) {
+  await collections.settings.updateOne({ _id: 'global' }, { $set: { maintenanceMode: true } });
+  await sendBackupToAllAdmins('Texnik ishlar rejimi yoqildi — Backup');
+  const reportChatId = triggerAdminChatId || (CONFIG.ADMIN_IDS.length > 0 ? CONFIG.ADMIN_IDS[0] : null);
+  notifyParticipantsOnMaintenance(reportChatId).catch((e) => {
+    console.error('Texnik ishlar xabarnomasi xatoligi:', e.message);
+  });
+}
+
 async function sendAdminPanel(chatId) {
   const settings = await getSettings();
   const total = await collections.participants.countDocuments();
@@ -581,6 +647,7 @@ async function sendAdminPanel(chatId) {
   const text =
     `⚙️ <b>Admin boshqaruv paneli</b>\n\n` +
     `📌 Qabul holati: <b>${settings.isOpen ? '🟢 Ochiq' : '🔴 Yopiq'}</b>\n` +
+    `🛠 Texnik ishlar: <b>${settings.maintenanceMode ? '🟡 Yoqilgan' : '⚪️ O\'chirilgan'}</b>\n` +
     `👥 Qatnashchilar: <b>${total} ta</b>\n` +
     `⏳ Tasdiq kutayotganlar: <b>${pendingCount} ta</b>\n` +
     `📝 Baholashlar soni: <b>${evalCount} ta</b>\n` +
@@ -801,6 +868,18 @@ async function handlePrivateMessage(msg) {
 
   if (!isAdmin(userId) && isRateLimited(userId)) return;
 
+  if (!isAdmin(userId)) {
+    const curSettings = await getSettings();
+    if (curSettings.maintenanceMode) {
+      await tgApi('sendMessage', {
+        chat_id: chatId,
+        text: '🛠 <b>Botda texnik ishlar olib borilmoqda.</b>\nIltimos, birozdan so\'ng qayta urinib ko\'ring.',
+        parse_mode: 'HTML'
+      }).catch(() => {});
+      return;
+    }
+  }
+
   collections.users.updateOne(
     { userId },
     {
@@ -1005,6 +1084,24 @@ async function handlePrivateMessage(msg) {
       text: `📣 <b>Xabar tarqatish (Broadcast)</b>\n\nHozir bazada jami <b>${totalUsers} ta</b> foydalanuvchi bor.\nTarqatmoqchi bo'lgan xabaringizni yuboring (matn, rasm, video yoki boshqa media):`,
       parse_mode: 'HTML',
       reply_markup: { keyboard: [[{ text: '❌ Bekor qilish' }]], resize_keyboard: true, one_time_keyboard: true }
+    });
+    return;
+  }
+
+  if ((text === '/maintenance on' || text === '/texnik on') && isAdmin(userId)) {
+    await tgApi('sendMessage', {
+      chat_id: chatId,
+      text: '🛠 Texnik ishlar rejimi yoqilmoqda... Backup yuborilib, barcha qatnashchilarga o\'rin va baholari jo\'natiladi.'
+    });
+    await enableMaintenanceMode(chatId);
+    return;
+  }
+
+  if ((text === '/maintenance off' || text === '/texnik off') && isAdmin(userId)) {
+    await collections.settings.updateOne({ _id: 'global' }, { $set: { maintenanceMode: false } });
+    await tgApi('sendMessage', {
+      chat_id: chatId,
+      text: '✅ Texnik ishlar rejimi o\'chirildi. Bot yana barcha uchun ishlayapti!'
     });
     return;
   }
@@ -1555,6 +1652,18 @@ async function handleCallbackQuery(query) {
   const data = String(query.data ?? '');
   const userId = user.id;
 
+  if (!isAdmin(userId)) {
+    const curSettings = await getSettings();
+    if (curSettings.maintenanceMode) {
+      await tgApi('answerCallbackQuery', {
+        callback_query_id: query.id,
+        text: '🛠 Botda texnik ishlar olib borilmoqda. Birozdan so\'ng urinib ko\'ring.',
+        show_alert: true
+      }).catch(() => {});
+      return;
+    }
+  }
+
   if (data === 'check_sub') {
     if (isRateLimited(userId)) {
       await tgApi('answerCallbackQuery', { callback_query_id: query.id, text: '⏳ Biroz kuting...' }).catch(() => {});
@@ -1744,6 +1853,30 @@ async function handleCallbackQuery(query) {
         text: `📣 <b>Xabar tarqatish (Broadcast)</b>\n\nHozir bazada jami <b>${totalUsers} ta</b> foydalanuvchi bor.\nTarqatmoqchi bo'lgan xabaringizni yuboring (matn, rasm, video yoki boshqa media):`,
         parse_mode: 'HTML',
         reply_markup: { keyboard: [[{ text: '❌ Bekor qilish' }]], resize_keyboard: true, one_time_keyboard: true }
+      });
+    } else if (action === 'maint_on') {
+      await tgApi('sendMessage', {
+        chat_id: query.message.chat.id,
+        text: '🛠 Texnik ishlar rejimi yoqilmoqda...\nAdminlarga JSON backup yuborilib, barcha qatnashchilarga joriy o\'rin va baholari jo\'natiladi.'
+      });
+      await enableMaintenanceMode(query.message.chat.id);
+      const settings = await getSettings();
+      await tgApi('editMessageReplyMarkup', {
+        chat_id: query.message.chat.id,
+        message_id: query.message.message_id,
+        reply_markup: buildAdminInlineKeyboard(settings)
+      }).catch(() => {});
+    } else if (action === 'maint_off') {
+      await collections.settings.updateOne({ _id: 'global' }, { $set: { maintenanceMode: false } });
+      const settings = await getSettings();
+      await tgApi('editMessageReplyMarkup', {
+        chat_id: query.message.chat.id,
+        message_id: query.message.message_id,
+        reply_markup: buildAdminInlineKeyboard(settings)
+      }).catch(() => {});
+      await tgApi('sendMessage', {
+        chat_id: query.message.chat.id,
+        text: '✅ Texnik ishlar rejimi o\'chirildi. Bot yana barcha uchun ishlayapti!'
       });
     } else if (action === 'backup') {
       await tgApi('sendMessage', { chat_id: query.message.chat.id, text: '💾 Baza backup tayyorlanmoqda...' });
@@ -2163,6 +2296,7 @@ th{color:#94a3b8;font-weight:600}
 
   <div class="grid">
     <div class="stat">Qabul holati<b>${settings.isOpen ? '🟢 Ochiq' : '🔴 Yopiq'}</b></div>
+    <div class="stat">Texnik ishlar<b>${settings.maintenanceMode ? '🟡 Yoqilgan' : '⚪️ O\'chirilgan'}</b></div>
     <div class="stat">Qatnashchilar<b>${totalCount} ta</b></div>
     <div class="stat">Jami ovozlar<b>${totalVotes} ta</b></div>
     <div class="stat">Baholashlar<b>${evalCount} ta</b></div>
@@ -2186,6 +2320,11 @@ th{color:#94a3b8;font-weight:600}
       <form method="POST" action="/admin/toggle" style="margin:0">
         <button type="submit" class="${settings.isOpen ? 'btn-danger' : 'btn-ok'}">
           ${settings.isOpen ? '🔴 Qabulni yopish' : '🟢 Qabulni ochish'}
+        </button>
+      </form>
+      <form method="POST" action="/admin/maintenance" style="margin:0">
+        <button type="submit" class="${settings.maintenanceMode ? 'btn-ok' : 'btn-danger'}" style="${settings.maintenanceMode ? '' : 'background:#d97706'}">
+          ${settings.maintenanceMode ? '✅ Texnik ishlarni o'chirish' : '🛠 Texnik ishlarni yoqish'}
         </button>
       </form>
     </div>
@@ -2566,6 +2705,18 @@ function startHttpServer() {
           if (message) {
             const adminChatId = CONFIG.ADMIN_IDS.length > 0 ? CONFIG.ADMIN_IDS[0] : null;
             runBroadcastText(message, adminChatId).catch((e) => console.error('Veb broadcast xatolik:', e.message));
+          }
+          res.writeHead(302, { Location: '/admin' });
+          res.end();
+          return;
+        }
+
+        if (req.method === 'POST' && urlPath === '/admin/maintenance') {
+          const settings = await getSettings();
+          if (!settings.maintenanceMode) {
+            await enableMaintenanceMode();
+          } else {
+            await collections.settings.updateOne({ _id: 'global' }, { $set: { maintenanceMode: false } });
           }
           res.writeHead(302, { Location: '/admin' });
           res.end();
